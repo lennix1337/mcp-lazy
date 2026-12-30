@@ -4,6 +4,10 @@
 
 **Your MCP servers start when an agent uses them, not when a session opens.**
 
+[![A drop sleeps in the wire between an agent and its MCP server. A tool call wakes it, it starts the server, brings the answer back and falls asleep again.](film/loop.webp)](film/film.mp4)
+
+<sub>Click for the version with sound. The film is [a Blood program too](film/).</sub>
+
 Every agent session starts every stdio MCP server in its configuration, and most sessions never call most of them. `mcp-lazy` stands in front of a server. It answers `initialize` and the tool, resource and prompt lists from a small cache, starts the real server on the first call, and stops it after some idle time.
 
 | One idle session on Windows | Direct | Behind `mcp-lazy` |

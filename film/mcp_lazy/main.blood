@@ -1,0 +1,542 @@
+/// The mcp-lazy film: 20 s, 120 beats per minute, one loop.
+/// The wire between the agent and the server is a hammock. A drop sleeps in it until a call shakes the wire.
+namespace bloodshot.mcp_lazy
+
+pub const BEATS: u64 = 40
+pub fn clock() -> bloodshot.BeatGrid { bloodshot.BeatGrid.new(120.0) }
+
+/// The beat each scene starts on.
+priv const WITHOUT: u64 = 4
+priv const NAME: u64 = 10
+priv const CALL: u64 = 13
+priv const CONFIG: u64 = 23
+priv const NUMBERS: u64 = 27
+priv const END: u64 = 33
+
+/// One idle session on Windows, from the README: what is measured, behind mcp-lazy, direct, and the first as a part of the second.
+priv const MEASURED: [(str, str, str, f32); 5] = [
+    ("GeneXus MCP, memory", "7 MB", "230 MB", 0.0304)
+    ("Plane MCP, memory", "7 MB", "130 MB", 0.0538)
+    ("GeneXus MCP, to open", "13 ms", "3 s", 0.0043)
+    ("Plane MCP, to open", "11 ms", "3 s", 0.0037)
+    ("input tokens per task*", "15k", "92k", 0.163)
+]
+priv const FOOTNOTE: str = "one idle session on Windows, rounded.   * with --on-demand-tools: 47 tools, Claude Sonnet"
+
+pub const POSTER: u8 = 20u8
+pub const MONO: u8 = 21u8
+pub const STRONG: u8 = 22u8
+
+priv fn soft(u: f32) -> f32 { let x = ui.clamp01(u); x * x * (3.0 - 2.0 * x) }
+/// Fast in, settled at the end.
+priv fn land(u: f32) -> f32 { let x = 1.0 - ui.clamp01(u); 1.0 - x * x * x * x }
+priv fn mix(a: f32, b: f32, u: f32) -> f32 { a + (b - a) * u }
+priv fn spring(t: f32, decay: f32, turns: f32) -> f32 { if t < 0.0 { 1.0 } else { std.f32.exp(-t * decay) * std.f32.cos(t * turns) } }
+
+/// A sentence with one word on a brush stroke.
+struct Phrase { parts: Vec<bloodshot.DisplayLine>, stamped: Vec<bool>, width: f32, letters: u64 }
+
+pub struct Film {
+    inks: Inks
+    phrases: Vec<Phrase>
+    name: bloodshot.DisplayLine
+    zed: bloodshot.DisplayLine
+    big: Vec<bloodshot.DisplayLine>
+}
+
+impl bloodshot.Painter for Film {
+    fn draw(f: Film, sample: bloodshot.Sample, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let b = bloodshot.secs(sample.t_ns) * 2.0
+        // What switches in one frame reads the frame, not the shutter sample: no double images.
+        let step = sample.frame.to_f32() / 30.0 + 0.001
+        let bare = v.style(ui.Style { bg: .None })
+        v.stack("root", ui.Box { style: bare, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            if b < WITHOUT.to_f32() { f.scene_sleep(b, mut st, mut v) }
+            else if b < NAME.to_f32() { f.scene_without(b - WITHOUT.to_f32(), step - WITHOUT.to_f32(), mut st, mut v) }
+            else if b < CALL.to_f32() { f.scene_name(b - NAME.to_f32(), b, mut st, mut v) }
+            else if b < CONFIG.to_f32() { f.scene_call(b - CALL.to_f32(), b, step - CALL.to_f32(), mut st, mut v) }
+            else if b < NUMBERS.to_f32() { f.scene_config(b - CONFIG.to_f32(), b, mut st, mut v) }
+            else if b < END.to_f32() { f.scene_numbers(b - NUMBERS.to_f32(), b, mut st, mut v) }
+            else { f.scene_end(b - END.to_f32(), b, mut st, mut v) }
+        }
+        st.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.04, bloom_threshold: 1.4, bloom_intensity: 0.03, bloom_radius_px: 26.0, star_intensity: 0.0, vignette: 0.10 })
+    }
+}
+
+// ── Words ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn small(mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, text: str, x: f32, y: f32, size: f32, ink: ui.Color) {
+    bloodshot.draw_text(mut v, mut st, key, text, bloodshot.TextSpec { x, y, size_pt: size, face: MONO, ink })
+}
+
+/// `x` is the left edge, or the middle when `centered`; `y` the baseline; `b` beats since it began; `out` 1 while it stays.
+priv fn Film.say(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, which: u64, x: f32, y: f32, centered: bool, b: f32, out: f32) {
+    if b < 0.0 || out <= 0.0 { return }
+    let p = f.phrases[which]
+    let left = if centered { x - p.width * 0.5 } else { x }
+    let pose = bloodshot.gpu.LayerTransform { opacity: out, ty: (1.0 - out) * -8.0 }
+    st.layer_begin(v, pose)
+    let at = left
+    for i in 0..p.parts.len() {
+        let l = p.parts[i]
+        if p.stamped[i] { f.inks.stroke(mut st, mut v, ui.Rect.new(at, y - l.cap_pt - 7.0, l.width_pt + 18.0, l.cap_pt + 14.0), land((b - 0.12) / 0.34), Stroke { seed: 11.0 + which.to_f32() * 7.0 }) }
+        at += l.width_pt + if p.stamped[i] { 18.0 } else { 0.0 }
+    }
+    st.layer_begin(v, pose)
+    at = left
+    let before: u64 = 0
+    for i in 0..p.parts.len() {
+        let l = p.parts[i]
+        let hit = p.stamped[i]
+        let first = before
+        l.draw_with(mut st, bloodshot.DisplaySpot { x: at + if hit { 9.0 } else { 0.0 }, y, align: 0.0, ink: if hit { INK } else { BONE } }) { k, _n =>
+            if hit { bloodshot.GlyphPose { alpha: ui.clamp01((b - 0.16) * 9.0) } } else { bloodshot.GlyphPose { alpha: ui.clamp01((b - (first + k).to_f32() * 0.012) * 8.0) } }
+        }
+        before += l.len()
+        at += l.width_pt + if hit { 18.0 } else { 0.0 }
+    }
+    st.layer_end(v)
+}
+
+// ── The room: agent, wire, drop, server ────────────────────────────────────────────────────────
+
+priv const AGENT: ui.Rect = ui.Rect { x: 40.0, y: 92.0, w: 246.0, h: 212.0 }
+priv const SERVER: ui.Rect = ui.Rect { x: 698.0, y: 92.0, w: 222.0, h: 212.0 }
+priv const WIRE_Y: f32 = 172.0
+priv const SAG: f32 = 158.0
+priv const SIZE: f32 = 60.0
+priv const LYING: f32 = -1.16
+
+@derive(Copy)
+struct Room {
+    wire: Wire = Wire { ax: 286.0, ay: 172.0, bx: 698.0, by: 172.0, sag: 158.0, press: 9.0 }
+    drop: Drop
+    on: f32 = 0.0
+    /// Lines of the agent's terminal that are visible.
+    said: f32 = 1.0
+    dream: f32 = 1.0
+    /// How far the two cards are pushed out of the frame, and how much of the wire shows.
+    apart: f32 = 0.0
+    line: f32 = 1.0
+}
+
+priv fn asleep(b: f32) -> Drop {
+    let breath = std.f32.sin(b * std.f32.PI)
+    let y = WIRE_Y + SAG + 9.0 - SIZE * 0.97 - breath * 1.2
+    Drop { x: 492.0, y, r: SIZE, turn: LYING + 0.012 * breath, stretch: 1.0 + 0.022 * breath }
+}
+
+/// Three Zs that leave the drop, one after the other. Whole again every four beats.
+priv fn Film.dream(f: Film, mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, b: f32, x: f32, y: f32, k: f32) {
+    if k <= 0.01 { return }
+    st.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: k })
+    st.bleed_begin(v)
+    for i in 0..3 {
+        let u = b / 4.0 + i.to_f32() / 3.0
+        let p = u - std.f32.floor(u)
+        let a = std.f32.sin(p * std.f32.PI)
+        f.zed.draw_with(mut st, bloodshot.DisplaySpot { x: x + 46.0 + 50.0 * p + 7.0 * std.f32.sin(p * 7.0), y: y - 44.0 - 98.0 * p, scale: 0.45 + 0.85 * p, ink: BONE }) { _k, _n => bloodshot.GlyphPose { alpha: a * a * 0.92, rot_rad: 0.22 * std.f32.sin(p * 5.0) } }
+    }
+    st.bleed_end(v)
+    st.layer_end(v)
+}
+
+priv fn Film.room(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, b: f32, r: Room) {
+    f.inks.lit(mut st, Light { x: 492.0, y: 300.0, r: 390.0, k: 0.40, x2: 800.0, y2: 210.0, r2: 300.0, k2: 0.62 * ui.clamp01(r.on) })
+    let away = r.apart * 420.0
+    let w = Wire { ax: r.wire.ax - away, bx: r.wire.bx + away, ..r.wire }
+    if r.line > 0.0 {
+        st.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: r.line })
+        f.inks.line(mut st, w)
+    }
+    st.layer_begin(v, bloodshot.gpu.LayerTransform { tx: -away })
+    st.bleed_begin(v)
+    flat(mut v, "ae", ui.Rect.new(AGENT.x - 1.2, AGENT.y - 1.2, AGENT.w + 2.4, AGENT.h + 2.4), LINE, 7.0)
+    flat(mut v, "ab", AGENT, PANEL, 6.0)
+    flat(mut v, "at", ui.Rect.new(AGENT.x, AGENT.y + 26.0, AGENT.w, 1.0), LINE, 0.0)
+    small(mut st, mut v, "an", "your agent", AGENT.x + 16.0, AGENT.y + 4.0, 13.0, GREY)
+    let (x, y) = (AGENT.x + 16.0, AGENT.y + 42.0)
+    small(mut st, mut v, "a0", "> what is open", x, y, 17.0, BONE)
+    small(mut st, mut v, "a0b", "  in this sprint?", x, y + 26.0, 17.0, BONE)
+    if r.said >= 2.0 { small(mut st, mut v, "a1", "tools/call", x, y + 68.0, 17.0, LIVE) }
+    if r.said >= 3.0 { small(mut st, mut v, "a2", "3 tasks", x, y + 104.0, 17.0, BONE); flat(mut v, "a2k", ui.Rect.new(x + 82.0, y + 111.0, 9.0, 9.0), CRIMSON, 1.0) }
+    st.layer_begin(v, bloodshot.gpu.LayerTransform { tx: away })
+    f.inks.server(mut st, mut v, "s", SERVER, 6.0, r.on, b, 2.0)
+    small(mut st, mut v, "sn", "MCP server", SERVER.x + 2.0, SERVER.y - 25.0, 14.0, GREY)
+    let running = r.on > 0.5
+    small(mut st, mut v, "ss", if running { "running" } else { "not started" }, SERVER.x + 2.0, SERVER.y + SERVER.h + 7.0, 14.0, if running { LIVE } else { GREY })
+    st.bleed_end(v)
+    st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+    f.inks.mascot(mut st, r.drop)
+    st.layer_end(v)
+    f.dream(mut st, v, b, r.drop.x, r.drop.y, r.dream)
+}
+
+priv const CAPTION: f32 = 466.0
+
+priv fn Film.scene_sleep(f: Film, b: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    f.room(mut st, mut v, b, Room { drop: asleep(b) })
+    f.say(mut st, mut v, 0, 480.0, CAPTION, true, b - 0.75, 1.0)
+}
+
+/// Where the drop is while it carries the call. `b` counts from the start of the scene.
+priv fn Film.scene_call(f: Film, b: f32, beat: f32, step: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let r = Room { drop: asleep(beat) }
+    let bed = r.drop
+    let door: (f32, f32) = (SERVER.x - 44.0, 212.0)
+    // 1: the call runs down the wire. 2: it wakes the drop. 3: the wire lets go. 4: contact. 5: back. 6: the answer. 7: sleep.
+    let run = ui.clamp01(b - 1.0)
+    r.wire.bead = 0.41 * run * (0.35 + 0.65 * run)
+    r.wire.glow = if b >= 1.0 && b < 2.0 { 1.0 } else { std.f32.exp(-std.f32.max(b - 2.0, 0.0) * 6.0) * if b < 1.0 { 0.0 } else { 1.0 } }
+    r.said = if step < 0.85 { 1.0 } else if step < 6.9 { 2.0 } else { 3.0 }
+    r.dream = 1.0 - ui.clamp01((b - 1.9) * 8.0)
+    let up = land((b - 2.0) / 0.5)
+    let tired = soft((b - 7.55) / 0.9)
+    r.drop.turn = mix(mix(bed.turn, 0.0, up), bed.turn, tired)
+    // Two blinks on the way down.
+    let lids = 1.0 - soft((b - 7.05) / 0.35) + 0.55 * std.f32.sin(ui.clamp01((b - 7.42) / 0.36) * std.f32.PI)
+    r.drop.open = if b < 2.0 { 0.0 } else { ui.clamp01((b - 2.0) * 12.0) * ui.clamp01(lids) }
+    r.drop.mouth = ui.clamp01((b - 2.0) * 12.0) * (1.0 - soft((b - 2.55) / 0.3))
+    if b >= 2.0 && b < 3.0 {
+        let load = soft((b - 2.35) / 0.6)
+        r.wire.sag = SAG + 40.0 * load + 16.0 * (1.0 - spring(b - 2.0, 5.0, 15.0)) * (1.0 - load)
+        r.wire.press = 9.0 + 9.0 * load
+        r.drop.stretch = 1.0 - 0.14 * load + 0.10 * std.f32.exp(-(b - 2.0) * 7.0)
+        r.drop.look_x = 0.10 * load
+    } else if b >= 3.0 && b < 5.75 {
+        r.wire.press = 0.0
+        r.wire.sag = 22.0 + 150.0 * spring(b - 3.0, 4.4, 15.0)
+        r.wire.shake = 13.0 * std.f32.exp(-(b - 3.0) * 1.7) * std.f32.sin((b - 3.0) * 21.0)
+    } else if b >= 5.75 {
+        let t = b - 5.75
+        r.wire.sag = SAG - 106.0 * spring(t, 4.2, 12.5)
+        r.wire.press = 9.0 * soft(t / 0.2) + 60.0 * t * std.f32.exp(-t * 7.0)
+        r.drop.stretch = 1.0 + 0.13 * (1.0 - soft(t / 0.12)) - 0.24 * std.f32.sin(t * 13.0) * std.f32.exp(-t * 5.0) + (bed.stretch - 1.0) * tired
+        r.drop.look_x = -0.11 * soft(t / 0.3) * (1.0 - tired)
+    }
+    let seat = r.wire.y(0.5) - SIZE * 0.97 * mix(1.0, 1.0 + 0.6 * (r.drop.stretch - 1.0), 1.0 - tired)
+    r.drop.y = if b < 2.0 { bed.y } else { mix(seat, bed.y, soft((b - 8.9) / 0.8)) }
+    if b >= 3.0 && b < 4.0 {
+        let u = b - 3.0
+        let low = WIRE_Y + SAG + 58.0 - SIZE
+        r.drop.x = mix(bed.x, door.0, u)
+        r.drop.y = mix(low, door.1, u) - 4.0 * 96.0 * u * (1.0 - u)
+        r.drop.turn = -0.62 * std.f32.sin(ui.clamp01(u * 1.15) * std.f32.PI)
+        r.drop.stretch = 1.0 + 0.17 * std.f32.cos(u * std.f32.PI) * std.f32.cos(u * std.f32.PI)
+        r.drop.look_x = 0.12
+    } else if b >= 4.0 && b < 5.0 {
+        let t = b - 4.0
+        let load = soft((t - 0.55) / 0.4)
+        r.drop.x = door.0 + 7.0 * std.f32.exp(-t * 7.0) + 5.0 * load
+        r.drop.y = door.1
+        r.drop.stretch = 1.0 + 0.24 * spring(t, 5.0, 15.0) * ui.clamp01(t * 20.0) - 0.10 * load
+        r.drop.look_x = 0.12 - 0.22 * load
+    } else if b >= 5.0 && b < 5.75 {
+        let u = (b - 5.0) / 0.75
+        r.drop.x = mix(door.0 + 5.0, bed.x, u)
+        r.drop.y = mix(door.1, WIRE_Y + 40.0 - SIZE, u) - 4.0 * 48.0 * u * (1.0 - u)
+        r.drop.turn = 0.55 * std.f32.sin(u * std.f32.PI)
+        r.drop.stretch = 1.0 + 0.13 * std.f32.cos(u * std.f32.PI) * std.f32.cos(u * std.f32.PI)
+        r.drop.look_x = -0.12
+    }
+    // The server fills from the bottom on contact, and empties once nobody needs it.
+    r.on = soft((b - 4.0) / 0.95) * (1.0 - soft((b - 8.0) / 0.9))
+    if b >= 6.0 && b < 6.95 {
+        let u = ui.clamp01((b - 6.0) / 0.9)
+        r.wire.bead = 0.41 * (1.0 - u * u)
+        r.wire.glow = ui.clamp01((b - 6.0) * 8.0) * (1.0 - ui.clamp01((u - 0.94) * 16.0))
+    }
+    if b >= 6.95 { r.wire.glow = 0.0 }
+    r.dream = std.f32.max(r.dream, soft((b - 8.7) / 0.6))
+    f.room(mut st, mut v, beat, r)
+    if b >= 4.0 && b < 4.7 {
+        // Contact: a ring that opens and thins.
+        let u = land((b - 4.0) / 0.7)
+        let ring = 26.0 + 66.0 * u
+        st.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: (1.0 - u) * 0.9 })
+        let _ = bloodshot.draw_panel(mut v, "ring", ui.Rect.new(SERVER.x - ring, door.1 - ring, 2.0 * ring, 2.0 * ring), bloodshot.PanelSpec { radius: ring, border: LIVE, border_w: 3.0 * (1.0 - u) + 0.4 })
+        st.layer_end(v)
+    }
+    f.say(mut st, mut v, 1, 480.0, CAPTION, true, b - 0.5, 1.0 - soft((b - 3.75) / 0.2))
+    f.say(mut st, mut v, 2, 480.0, CAPTION, true, b - 4.0, 1.0 - soft((b - 6.8) / 0.2))
+    f.say(mut st, mut v, 3, 480.0, CAPTION, true, b - 7.05, 1.0)
+}
+
+// ── Without it ─────────────────────────────────────────────────────────────────────────────────
+
+priv fn Film.tower(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, r: ui.Rect, rows: f32, b: f32, name: str, weight: str, jolt: f32) {
+    // It falls for half a beat and lands on the beat.
+    let u = ui.clamp01(b + 0.5) * 2.0
+    if b < -0.5 { return }
+    let fall = if b < 0.0 { -(r.y + r.h + 40.0) * (1.0 - (u * u)) } else { 0.0 }
+    st.layer_begin(v, bloodshot.gpu.LayerTransform { ty: fall + jolt })
+    st.bleed_begin(v)
+    f.inks.server(mut st, mut v, key, r, rows, land(b / 0.7), b, r.x * 0.01)
+    small(mut st, mut v, "${key}n", name, r.x + 1.0, r.y - 44.0, 15.0, BONE)
+    small(mut st, mut v, "${key}w", weight, r.x + 1.0, r.y - 24.0, 13.0, LIVE)
+    st.bleed_end(v)
+}
+
+priv fn Film.scene_without(f: Film, b: f32, step: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let heat = 0.30 * land(b - 1.0) + 0.34 * land(b - 2.0)
+    f.inks.lit(mut st, Light { x: 680.0, y: 330.0, r: 470.0, k: 0.12 + heat })
+    let jolt = 9.0 * std.f32.exp(-std.f32.max(b - 1.0, 0.0) * 7.0) * std.f32.sin(std.f32.max(b - 1.0, 0.0) * 32.0) + 7.0 * std.f32.exp(-std.f32.max(b - 2.0, 0.0) * 7.0) * std.f32.sin(std.f32.max(b - 2.0, 0.0) * 32.0)
+    st.layer_begin(v, bloodshot.gpu.LayerTransform { ty: jolt })
+    st.bleed_begin(v)
+    flat(mut v, "floor", ui.Rect.new(420.0, 384.0, 476.0, 1.4), LINE, 0.0)
+    let card = ui.Rect.new(64.0, 84.0, 280.0, 92.0)
+    flat(mut v, "ce", ui.Rect.new(card.x - 1.2, card.y - 1.2, card.w + 2.4, card.h + 2.4), LINE, 7.0)
+    flat(mut v, "cb", card, PANEL, 6.0)
+    flat(mut v, "ct", ui.Rect.new(card.x, card.y + 26.0, card.w, 1.0), LINE, 0.0)
+    small(mut st, mut v, "cn", "new session", card.x + 14.0, card.y + 5.0, 12.0, GREY)
+    let typed = "$$ agent"
+    let n = std.num.min((ui.clamp01(b / 0.5) * 7.0).to_u64(), 7)
+    small(mut st, mut v, "cp", typed[0..n], card.x + 14.0, card.y + 41.0, 17.0, BONE)
+    if b % 1.0 < 0.5 && b > 0.5 { flat(mut v, "caret", ui.Rect.new(card.x + 14.0 + 7.6 * 10.2, card.y + 43.0, 8.0, 17.0), CRIMSON, 0.0) }
+    st.bleed_end(v)
+    f.tower(mut st, mut v, "t1", ui.Rect.new(438.0, 96.0, 206.0, 288.0), 10.0, b - 1.0, "GeneXus MCP", "230 MB   3 s to open", jolt)
+    f.tower(mut st, mut v, "t2", ui.Rect.new(678.0, 221.0, 206.0, 163.0), 6.0, b - 2.0, "Plane MCP", "130 MB   3 s to open", jolt)
+    // The total, one jump per landing.
+    let which = if step < 1.0 { 0 } else if step < 2.0 { 1 } else { 2 }
+    let since = std.f32.max(b - which.to_f32(), 0.0) + if which == 0 { 4.0 } else { 0.0 }
+    let l = f.big[which]
+    st.layer_begin(v, bloodshot.gpu.LayerTransform { ty: jolt })
+    l.draw(mut st, bloodshot.DisplaySpot { x: 64.0, y: 330.0, align: 0.0, scale: 1.0 + 0.10 * std.f32.exp(-since * 7.0), ink: if which == 0 { GREY } else { BONE } })
+    small(mut st, mut v, "idle", "already in memory", 66.0, 352.0, 14.0, GREY)
+    st.layer_end(v)
+    f.say(mut st, mut v, 4, 480.0, CAPTION + 8.0, true, b - 0.1, 1.0 - soft((b - 3.6) / 0.12))
+    f.say(mut st, mut v, 5, 480.0, CAPTION + 8.0, true, b - 4.0, 1.0)
+}
+
+// ── The name ───────────────────────────────────────────────────────────────────────────────────
+
+/// The name on its stroke. `y` is the baseline; `out` how far it has moved, up being negative.
+priv fn Film.title(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, b: f32, y: f32, out: f32) {
+    if out <= -520.0 { return }
+    let l = f.name
+    let left = 480.0 - l.width_pt * 0.5
+    let pose = bloodshot.gpu.LayerTransform { anchor_x: 480.0, anchor_y: y - l.cap_pt * 0.5, rotate_deg: -1.6, sx: 1.0 + 0.04 * std.f32.exp(-b * 8.0), sy: 1.0 + 0.04 * std.f32.exp(-b * 8.0), ty: out }
+    st.bleed_begin(v)
+    st.layer_begin(v, pose)
+    f.inks.stroke(mut st, mut v, ui.Rect.new(left - 36.0, y - l.cap_pt - 20.0, l.width_pt + 84.0, l.cap_pt + 40.0), land(b / 0.5), Stroke { seed: 71.0, margin: 26.0, wobble: 4.2 })
+    st.layer_begin(v, pose)
+    l.draw_with(mut st, bloodshot.DisplaySpot { x: 480.0, y, ink: INK }) { i, _n =>
+        let q = land((b - 0.05 - i.to_f32() * 0.030) / 0.36)
+        bloodshot.GlyphPose { dy: (1.0 - q) * 50.0, alpha: ui.clamp01(q * 2.0), skew_x: (1.0 - q) * 0.2 }
+    }
+    st.layer_effect(bloodshot.gpu.LayerEffect.turbulent_displace(bloodshot.gpu.NoiseField { scale_x_px: 14.0, scale_y_px: 14.0, seed: 5u32, octaves: 2u32 }, 3.2, 3.2, bloodshot.gpu.BlurEdge.Transparent))
+    st.layer_end(v)
+    st.bleed_end(v)
+}
+
+/// Asleep on the top edge of the stroke.
+priv fn on_title(b: f32, beat: f32, y: f32) -> Drop {
+    let breath = std.f32.sin(beat * std.f32.PI)
+    let t = b - 0.9
+    let u = ui.clamp01(t + 0.5) * 2.0
+    let fall = if t < 0.0 { -340.0 * (1.0 - u * u) } else { 0.0 }
+    let squash = if t < 0.0 { 0.10 } else { -0.22 * spring(t, 5.0, 14.0) }
+    Drop { x: 676.0, y: y + fall - breath * 0.9 - 30.0 * squash.abs() * 0.0, r: 40.0, turn: LYING - 0.06, stretch: 1.0 + squash * 0.5 + 0.02 * breath }
+}
+
+priv fn Film.scene_name(f: Film, b: f32, beat: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    f.inks.lit(mut st, Light { x: 480.0, y: 250.0, r: 520.0, k: 0.30 })
+    f.title(mut st, mut v, b, 330.0, 0.0)
+    st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+    let d = on_title(b, beat, 330.0 - f.name.cap_pt - 60.0)
+    if b > 0.4 { f.inks.mascot(mut st, d) }
+    st.layer_end(v)
+    f.dream(mut st, v, beat, d.x, d.y, soft((b - 1.2) / 0.5))
+    f.say(mut st, mut v, 6, 480.0, CAPTION - 22.0, true, b - 1.0, 1.0)
+}
+
+// ── One change in the configuration ────────────────────────────────────────────────────────────
+
+priv fn Film.scene_config(f: Film, b: f32, beat: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    f.inks.lit(mut st, Light { x: 480.0, y: 230.0, r: 520.0, k: 0.22 + 0.12 * land(b - 1.0) })
+    let r = ui.Rect.new(134.0, 96.0, 692.0, 278.0)
+    let (x, y, s): (f32, f32, f32) = (r.x + 26.0, r.y + 50.0, 18.0)
+    let w = s * 0.6
+    let row: f32 = 34.0
+    let open = land((b - 1.0) / 0.4)
+    st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+    flat(mut v, "we", ui.Rect.new(r.x - 1.2, r.y - 1.2, r.w + 2.4, r.h + 2.4), LINE, 8.0)
+    flat(mut v, "wb", r, PANEL, 7.0)
+    flat(mut v, "wt", ui.Rect.new(r.x, r.y + 30.0, r.w, 1.0), LINE, 0.0)
+    small(mut st, mut v, "wn", "mcp.json", r.x + 16.0, r.y + 7.0, 13.0, GREY)
+    let past = bloodshot.mix_color(BONE, bloodshot.mix_color(PANEL, GREY, 0.72), open)
+    small(mut st, mut v, "l0", "\"plane\": {", x, y, s, BONE)
+    if open > 0.05 {
+        small(mut st, mut v, "m1", "-", x, y + row, s, past)
+        small(mut st, mut v, "m2", "-", x, y + 2.0 * row, s, past)
+    }
+    small(mut st, mut v, "l1", "\"command\": \"uvx\",", x + 2.0 * w, y + row, s, past)
+    small(mut st, mut v, "l2", "\"args\": [\"plane-mcp-server\", \"stdio\"]", x + 2.0 * w, y + 2.0 * row, s, past)
+    small(mut st, mut v, "l5", "}", x, y + (3.0 + 2.0 * open) * row, s, BONE)
+    if b >= 1.0 {
+        let e = y + 3.0 * row
+        f.inks.stroke(mut st, mut v, ui.Rect.new(x + 14.0 * w + 5.0, e - 1.0, 8.0 * w + 10.0, 26.0), land((b - 1.0) / 0.35), Stroke { seed: 41.0, bright: true, margin: 9.0, wobble: 1.6 })
+        st.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: ui.clamp01((b - 1.0) * 6.0) })
+        small(mut st, mut v, "p1", "+", x, e, s, LIVE)
+        small(mut st, mut v, "n1", "\"command\": \"", x + 2.0 * w, e, s, BONE)
+        if b >= 1.18 { bloodshot.draw_text(mut v, mut st, "n1b", "mcp-lazy", bloodshot.TextSpec { x: x + 14.0 * w + 9.0, y: e, size_pt: s, face: STRONG, ink: INK }) }
+        small(mut st, mut v, "n1c", "\",", x + 22.0 * w + 20.0, e, s, BONE)
+        if b >= 1.5 {
+            small(mut st, mut v, "p2", "+", x, e + row, s, LIVE)
+            small(mut st, mut v, "n2", "\"args\": [", x + 2.0 * w, e + row, s, BONE)
+            small(mut st, mut v, "n2b", "\"--\", \"uvx\",", x + 11.0 * w, e + row, s, LIVE)
+            small(mut st, mut v, "n2c", "\"plane-mcp-server\", \"stdio\"]", x + 24.0 * w, e + row, s, BONE)
+        }
+    }
+    st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+    let nap = Drop { x: r.x + r.w - 92.0, y: r.y - 31.0 - 0.8 * std.f32.sin(beat * std.f32.PI), r: 33.0, turn: LYING, stretch: 1.0 + 0.02 * std.f32.sin(beat * std.f32.PI) }
+    f.inks.mascot(mut st, nap)
+    st.layer_end(v)
+    f.say(mut st, mut v, 7, 480.0, CAPTION - 14.0, true, b - 1.0, 1.0)
+}
+
+// ── The numbers ────────────────────────────────────────────────────────────────────────────────
+
+priv fn Film.scene_numbers(f: Film, b: f32, beat: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    f.inks.lit(mut st, Light { x: 520.0, y: 300.0, r: 560.0, k: 0.16 })
+    f.say(mut st, mut v, 8, 64.0, 92.0, false, b, 1.0)
+    let (bar, wide, first, step): (f32, f32, f32, f32) = (322.0, 336.0, 176.0, 54.0)
+    let (mine, direct): (f32, f32) = (694.0, 812.0)
+    st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+    small(mut st, mut v, "h1", "mcp-lazy", mine, first - 40.0, 14.0, LIVE)
+    small(mut st, mut v, "h2", "direct", direct, first - 40.0, 14.0, GREY)
+    for i in 0..MEASURED.len {
+        let m = MEASURED[i]
+        // Each row lands on its beat: the bar fills whole, then drops to what is left of it.
+        let t = b - 0.5 - i.to_f32() * 0.75
+        if t < 0.0 { continue }
+        let y = first + i.to_f32() * step
+        small(mut st, mut v, "r${i}n", m.0, 64.0, y - 3.0, 16.0, BONE)
+        let full = land(t / 0.3)
+        let left = std.f32.max(m.3, 0.008)
+        let red = if t < 0.42 { full } else { mix(left, 1.0, 1.0 - land((t - 0.42) / 0.55)) }
+        f.inks.gauge(mut st, ui.Rect.new(bar, y, wide, 17.0), red, full, beat)
+        if t >= 0.42 { bloodshot.draw_text(mut v, mut st, "r${i}m", m.1, bloodshot.TextSpec { x: mine, y: y - 5.0, size_pt: 19.0, face: STRONG, ink: BONE }) }
+        small(mut st, mut v, "r${i}d", m.2, direct, y - 3.0, 16.0, GREY)
+        if i + 1 < MEASURED.len { flat(mut v, "r${i}l", ui.Rect.new(64.0, y + 34.0, 832.0 * full, 0.8), bloodshot.mix_color(INK, LINE, 0.8), 0.0) }
+    }
+    if b > 4.0 { small(mut st, mut v, "foot", FOOTNOTE, 64.0, 470.0, 13.0, GREY) }
+    st.layer_end(v)
+}
+
+// ── The end is the beginning ───────────────────────────────────────────────────────────────────
+
+priv fn Film.scene_end(f: Film, b: f32, beat: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    // The title is pulled away, up; the drop stays behind, falls asleep as it is, and the wire catches it.
+    let pull = ui.clamp01((b - 4.5) / 0.6)
+    let up = 16.0 * std.f32.sin(ui.clamp01((b - 4.2) / 0.3) * std.f32.PI * 0.5) * (1.0 - pull) - 540.0 * pull * pull
+    let y: f32 = 306.0
+    let (leave, caught): (f32, f32) = (4.72, 5.6)
+    let here = on_title(b + 0.4, beat, y - f.name.cap_pt - 60.0)
+    let bed = asleep(beat)
+    let u = ui.clamp01((b - leave) / (caught - leave))
+    let t = std.f32.max(b - caught, 0.0)
+    let come = if b < 4.55 { 1.0 } else { 1.0 - land((b - 4.55) / 0.95) }
+    let w = Wire { ax: AGENT.x + AGENT.w, ay: WIRE_Y, bx: SERVER.x, by: WIRE_Y, sag: if b < caught { 26.0 } else { SAG - (SAG - 26.0) * spring(t, 4.6, 12.0) }, press: 9.0 * soft(t / 0.2) + 60.0 * t * std.f32.exp(-t * 7.0) }
+    let seat = w.y(0.5) - SIZE * 0.97
+    let meet = WIRE_Y + 26.0 - SIZE * 0.97
+    let d = if b < caught {
+        Drop { x: mix(here.x, bed.x, u), y: mix(here.y + if u > 0.0 { 0.0 } else { up }, meet, u * u) - 30.0 * std.f32.sin(u * std.f32.PI) * (1.0 - u), r: mix(here.r, SIZE, u), turn: here.turn - 6.2831853 * soft(u), stretch: here.stretch }
+    } else { Drop { y: mix(seat, bed.y, soft((t - 0.8) / 0.5)), stretch: mix(here.stretch, bed.stretch, soft(t / 0.3)) - 0.20 * std.f32.sin(t * 13.0) * std.f32.exp(-t * 5.0), ..bed } }
+    let dreams = soft((b - 0.9) / 0.5) * (1.0 - soft((b - 4.4) / 0.2)) + soft((t - 0.15) / 0.6)
+    if come >= 1.0 {
+        f.inks.lit(mut st, Light { x: 492.0, y: 300.0, r: 390.0, k: 0.40 })
+        f.title(mut st, mut v, b, y, up)
+        st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+        f.inks.mascot(mut st, d)
+        st.layer_end(v)
+        f.dream(mut st, v, beat, d.x, d.y, dreams)
+    } else {
+        f.room(mut st, mut v, beat, Room { wire: w, drop: d, apart: come, line: 1.0 - come * come, dream: dreams })
+        f.title(mut st, mut v, b, y, up)
+    }
+    let words = 1.0 - ui.clamp01((b - 4.35) / 0.22)
+    f.say(mut st, mut v, 9, 480.0, y + 94.0, true, b - 1.0, words)
+    if b > 2.0 && words > 0.0 {
+        st.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: words * ui.clamp01((b - 2.0) * 4.0) })
+        small(mut st, mut v, "url", "github.com/lennix1337/mcp-lazy", 480.0 - 29.0 * 0.6 * 20.0 * 0.5, y + 124.0, 20.0, BONE)
+        st.layer_end(v)
+    }
+}
+
+// ── Assembly ───────────────────────────────────────────────────────────────────────────────────
+
+priv fn shaped(text: str, size: f32, face: u8, tracking: f32) -> bloodshot.DisplayLine needs { bloodshot.TextHost } fails { bloodshot.Error } {
+    bloodshot.DisplayLine.shape(text, bloodshot.DisplayFace { slot: face, size_pt: size, tracking_em: tracking, hang_leading: false })?
+}
+
+/// `[WORD]` is the stamped one.
+priv fn phrase(text: str, size: f32) -> Phrase needs { bloodshot.TextHost } fails { bloodshot.Error } {
+    let p = Phrase { parts: [], stamped: [], width: 0.0, letters: 0 }
+    let pieces = std.text.split(text.replace("]", "["), "[")
+    for i in 0..pieces.len() {
+        let piece = pieces[i].clone()
+        if piece.is_empty() { continue }
+        let hit = i % 2 == 1
+        // Outer spaces have no ink; the width keeps them.
+        let l = shaped(piece, size, STRONG, 0.0)?
+        p.width += l.width_pt + if hit { 18.0 } else { 0.0 }
+        p.letters += l.len()
+        p.parts.push(l)
+        p.stamped.push(hit)
+    }
+    p
+}
+
+priv fn build(folder: str, sound: Option<str>) -> bloodshot.Scene<Film> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let faces: [(u8, str); 3] = [(POSTER, "$folder/fonts/Anton-Regular.ttf"), (MONO, "$folder/fonts/JetBrainsMono-Regular.ttf"), (STRONG, "$folder/fonts/JetBrainsMono-ExtraBold.ttf")]
+    let fonts: Vec<bloodshot.FontSpec> = []
+    for (slot, file) in faces {
+        if !bloodshot.register_font_file(file, slot) { fail bloodshot.err(bloodshot.ErrorKind.Io, "missing font: $file") }
+        fonts.push(bloodshot.FontSpec { slot, spec: file.clone() })
+    }
+    let shaders = bloodshot.gpu.ShaderTable {}
+    let inks = Inks.new(mut shaders)?
+    let phrases: Vec<Phrase> = []
+    for t in [
+        "[SHH.] your servers are sleeping."
+        "a tool [CALL] comes in."
+        "it [WAKES] the server."
+        "and everyone goes back to [SLEEP]"
+        "every new [SESSION] starts every server."
+        "tools you called so far: [ZERO]"
+        "MCP servers that start when you [USE] them."
+        "put it in [FRONT] of the command. done."
+        "up to [97%] less memory while idle."
+        "written in [BLOOD]"
+    ] { phrases.push(phrase(t, 25.0)?) }
+    let film = Film { inks, phrases: move phrases, name: shaped("MCP-LAZY", 176.0, POSTER, 0.012)?, zed: shaped("Z", 34.0, POSTER, 0.0)?, big: [shaped("0 MB", 108.0, POSTER, 0.0)?, shaped("230 MB", 108.0, POSTER, 0.0)?, shaped("360 MB", 108.0, POSTER, 0.0)?] }
+    let g = clock()
+    let seq = bloodshot.Seq.new()
+    for (n, name) in [(0u64, "Sleep"), (WITHOUT, "Without"), (NAME, "Name"), (CALL, "Call"), (CONFIG, "Config"), (NUMBERS, "Numbers"), (END, "End")] {
+        seq.seek(g.beat_ns(n))
+        let _ = seq.beat(name)
+    }
+    seq.seek(g.beat_ns(BEATS))
+    let cuts: Vec<u64> = [g.beat_ns(n) for n in [WITHOUT, NAME, CALL, CONFIG, NUMBERS, END]]
+    let audio: Vec<bloodshot.AudioClip> = match sound {
+        .Some(wav) => {
+            bloodshot.write_wav_i16(wav, score())?
+            [bloodshot.AudioClip.single(wav)]
+        }
+        .None => []
+    }
+    bloodshot.Scene<Film> { title: "mcp-lazy", duration_ns: g.beat_ns(BEATS), rig: move film, shaders: move shaders, spec: bloodshot.CanvasSpec.hd1080p60(), tl: seq.compile_timeline()?, audio, cuts, auto_glide: true, fonts }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        let params = try { bloodshot.FilmParams.parse(std.os.args())? } catch { u => return cli.report(u) }
+        try {
+            params.apply_cli_overrides()?
+            let .Some(opts) = params.finish()? else { return 0u8 }
+            let sound: Option<str> = if opts.uses_audio() { .Some("target/mcp_lazy.wav") } else { .None }
+            bloodshot.run_scene_cli(build("../film", sound)?, opts)
+        } catch { e => { std.sys.Stdio.eprintln("mcp-lazy: ${e.detail}"); 1u8 } }
+    }
+}

@@ -61,14 +61,19 @@ A client that puts every tool definition in the prompt pays for all of them on e
 
 Measured on the 47 tools of two real servers, with 12 tasks per run:
 
-RESULTADO
+| Input tokens per task | Whole list | `--on-demand-tools` | Tasks done right |
+|---|---:|---:|---|
+| Claude Sonnet | 92,000 | 15,000 | 24 of 24 in both |
+| Claude Haiku | 110,000 | 17,000 | 36 of 36, and 24 of 24 |
+
+Each task takes about one more model turn, 1 to 2 seconds.
 
 - **Turn it on only where the client loads every definition.** Claude Code, Codex and others already defer tools on their own. There it saves nothing and adds a step.
 - **It is per server.** Large lists gain; for a handful of small tools, leave it off.
 - **The client sees one tool, `call_tool`.** Permission rules by tool name, and hints such as read-only, no longer tell the real tools apart. Leave it off for a server whose dangerous tools you approve one by one.
-- **A wrong guess does not reach the server.** An unknown name returns the names; a missing required argument returns the definition.
+- **A wrong guess does not reach the server.** An unknown name returns the names. A missing required argument, or one the tool does not have, returns the definition. Before this check Haiku got 46 of 48 right.
 - Results pass through untouched, images and errors included.
-- It does not touch the output of shell commands, so it works alongside tools such as `rtk`.
+- It does not touch the output of shell commands, which is what tools such as `rtk` shorten.
 
 ## What to expect
 

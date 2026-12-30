@@ -1,0 +1,270 @@
+/// The soundtrack: every sound is computed here, on the same beats as the picture. What rings past the end comes back at the start.
+namespace bloodshot.mcp_lazy
+
+priv const SR: f64 = 48000.0
+priv const TAU: f64 = 6.283185307179586
+
+priv fn hz(midi: f64) -> f64 { 440.0 * std.f64.pow(2.0, (midi - 69.0) / 12.0) }
+priv fn at_beat(n: f64) -> f64 { n * 0.5 }
+
+priv fn play(mut tr: audio.sfx.Track, at: f64, long: f64, gain: f64, pan: f64, f: (f64) -> f64) {
+    let n = tr.frames()
+    let from = (at * SR).to_u64()
+    let count = (long * SR).to_u64()
+    let a = (pan + 1.0) * 0.25 * std.f64.PI
+    let (l, r) = (std.f64.cos(a) * gain, std.f64.sin(a) * gain)
+    for i in 0..count {
+        let t = i.to_f64() / SR
+        let edge = std.f64.min(1.0, std.f64.min(t * 1500.0, (long - t) * 300.0))
+        let x = f(t) * edge
+        let k = ((from + i) % n) * 2
+        tr.samples[k] = tr.samples[k] + (x * l).to_f32()
+        tr.samples[k + 1] = tr.samples[k + 1] + (x * r).to_f32()
+    }
+}
+
+priv fn hiss(i: u64) -> f64 {
+    let x = (i.wrapping_add(0x9E3779B97F4A7C15u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    let y = (x ^ (x >> 29)).wrapping_mul(0x94D049BB133111EBu64)
+    ((y ^ (y >> 32)) & 0xFFFFFFu64).to_f64() / 8388608.0 - 1.0
+}
+
+priv fn air(mut tr: audio.sfx.Track, at: f64, long: f64, gain: f64, pan: (f64, f64), band: (f64) -> (f64, f64), env: (f64) -> f64, seed: u64) {
+    let n = tr.frames()
+    let from = (at * SR).to_u64()
+    let count = (long * SR).to_u64()
+    let a: f64 = 0.0
+    let a2: f64 = 0.0
+    let b: f64 = 0.0
+    for i in 0..count {
+        let t = i.to_f64() / SR
+        let (lo, hi) = band(t)
+        let kh = 1.0 - std.f64.exp(-TAU * hi / SR)
+        let kl = 1.0 - std.f64.exp(-TAU * lo / SR)
+        a += (hiss(i + seed * 1000003) - a) * kh
+        a2 += (a - a2) * kh
+        b += (a2 - b) * kl
+        let x = (a2 - b) * env(t) * gain * std.f64.min(1.0, (long - t) * 300.0)
+        let p = pan.0 + (pan.1 - pan.0) * t / long
+        let g = (p + 1.0) * 0.25 * std.f64.PI
+        let k = ((from + i) % n) * 2
+        tr.samples[k] = tr.samples[k] + (x * std.f64.cos(g)).to_f32()
+        tr.samples[k + 1] = tr.samples[k + 1] + (x * std.f64.sin(g)).to_f32()
+    }
+}
+
+priv fn fade(t: f64, half: f64) -> f64 { std.f64.exp(-t / half) }
+
+priv fn kick(mut tr: audio.sfx.Track, b: f64, g: f64) {
+    play(mut tr, at_beat(b), 0.40, 0.80 * g, 0.0) { t =>
+        let ph = TAU * (46.0 * t + 118.0 * 0.028 * (1.0 - fade(t, 0.028)))
+        std.f64.tanh(1.7 * std.f64.sin(ph) * fade(t, 0.13)) + 0.22 * std.f64.sin(TAU * 1700.0 * t) * fade(t, 0.003)
+    }
+}
+
+priv fn clap(mut tr: audio.sfx.Track, b: f64, g: f64) {
+    air(mut tr, at_beat(b), 0.22, 1.5 * g, (-0.12, 0.12), { _t => (900.0, 5200.0) }, { t => fade(t, 0.045) + if t < 0.012 { 0.6 } else { 0.0 } }, (b * 8.0).to_u64() + 11)
+    play(mut tr, at_beat(b), 0.12, 0.20 * g, 0.0) { t => std.f64.sin(TAU * 196.0 * t) * fade(t, 0.03) }
+}
+
+priv fn hat(mut tr: audio.sfx.Track, b: f64, g: f64, open: bool) {
+    let m = if open { 0.085 } else { 0.018 }
+    air(mut tr, at_beat(b), if open { 0.24 } else { 0.07 }, 0.75 * g, (0.22, 0.22), { _t => (7600.0, 15500.0) }, { t => fade(t, m) }, (b * 8.0).to_u64() + 300)
+}
+
+priv fn bass(mut tr: audio.sfx.Track, b: f64, long: f64, midi: f64, g: f64) {
+    let f = hz(midi)
+    play(mut tr, at_beat(b), long, 0.40 * g, 0.0) { t =>
+        let lid = 0.25 + 0.75 * fade(t, 0.11)
+        let s = std.f64.sin(TAU * f * t)
+        let h = 1.0
+        let sum = s
+        for k in 2..7 {
+            h = h * (0.36 + 0.30 * lid)
+            sum += h * std.f64.sin(TAU * f * k.to_f64() * t + 0.3 * k.to_f64())
+        }
+        std.f64.tanh(1.25 * sum) * (0.35 + 0.65 * fade(t, 0.20))
+    }
+}
+
+priv fn glass(mut tr: audio.sfx.Track, b: f64, midi: f64, g: f64, pan: f64, ring: f64) {
+    let f = hz(midi)
+    for (d, v, side) in [(0.0f64, 1.0f64, 1.0f64), (0.375f64, 0.34f64, -1.0f64), (0.75f64, 0.14f64, 1.0f64)] {
+        play(mut tr, at_beat(b) + d, ring * 3.4, 0.17 * g * v, std.f64.clamp(pan * side, -1.0, 1.0)) { t =>
+            let m = std.f64.sin(TAU * f * 3.51 * t) * 1.5 * fade(t, ring * 0.20)
+            (std.f64.sin(TAU * f * t + m) + 0.28 * std.f64.sin(TAU * f * 2.006 * t) * fade(t, ring * 0.4)) * fade(t, ring)
+        }
+    }
+}
+
+priv fn pad(mut tr: audio.sfx.Track, b: f64, long: f64, notes: [f64], g: f64) {
+    for i in 0..notes.len {
+        let f = hz(notes[i])
+        play(mut tr, at_beat(b), at_beat(long), 0.05 * g, if i % 2 == 0 { -0.45 } else { 0.45 }) { t =>
+            let e = std.f64.min(1.0, t / 0.25) * std.f64.min(1.0, (at_beat(long) - t) / 0.35)
+            (std.f64.sin(TAU * f * 0.998 * t) + 0.6 * std.f64.sin(TAU * f * 1.004 * t) + 0.25 * std.f64.sin(TAU * f * 2.0 * t)) * e
+        }
+    }
+}
+
+priv fn stamp(mut tr: audio.sfx.Track, b: f64, g: f64) {
+    air(mut tr, at_beat(b), 0.34, 1.7 * g, (-0.45, 0.45), { t => (260.0, 1500.0 + 5200.0 * t) }, { t => std.f64.min(1.0, t * 40.0) * fade(t, 0.10) }, (b * 4.0).to_u64() + 900)
+    play(mut tr, at_beat(b), 0.9, 0.85 * g, 0.0) { t =>
+        let ph = TAU * (38.0 * t + 70.0 * 0.05 * (1.0 - fade(t, 0.05)))
+        std.f64.tanh(1.5 * std.f64.sin(ph)) * fade(t, 0.24)
+    }
+}
+
+priv fn riser(mut tr: audio.sfx.Track, b: f64, long: f64, g: f64) {
+    let s = at_beat(long)
+    air(mut tr, at_beat(b), s, 0.9 * g, (-0.3, 0.3), { t => (300.0 + 2600.0 * t / s, 1200.0 + 9000.0 * (t / s) * (t / s)) }, { t => (t / s) * (t / s) }, 7000 + b.to_u64())
+}
+
+/// A plucked wire: the pitch wobbles while it settles.
+priv fn twang(mut tr: audio.sfx.Track, b: f64, midi: f64, g: f64, long: f64) {
+    let f = hz(midi)
+    play(mut tr, at_beat(b), long, 0.34 * g, 0.0) { t =>
+        let ph = TAU * f * t + 2.6 * std.f64.sin(TAU * 7.5 * t) * fade(t, long * 0.28)
+        (std.f64.sin(ph) + 0.55 * std.f64.sin(2.0 * ph) * fade(t, long * 0.2) + 0.3 * std.f64.sin(3.0 * ph) * fade(t, long * 0.12)) * fade(t, long * 0.24)
+    }
+}
+
+/// A key pressed on a keyboard.
+priv fn key(mut tr: audio.sfx.Track, b: f64, g: f64, seed: u64) {
+    air(mut tr, at_beat(b), 0.03, 1.6 * g, (-0.25, -0.25), { _t => (1500.0, 6800.0) }, { t => fade(t, 0.005) }, 3000 + seed)
+    play(mut tr, at_beat(b), 0.05, 0.10 * g, -0.25) { t => std.f64.sin(TAU * (190.0 + 13.0 * (seed % 5).to_f64()) * t) * fade(t, 0.010) }
+}
+
+/// Something heavy meets the floor.
+priv fn slam(mut tr: audio.sfx.Track, b: f64, g: f64, pan: f64) {
+    play(mut tr, at_beat(b), 1.3, 1.0 * g, 0.0) { t =>
+        let ph = TAU * (30.0 * t + 100.0 * 0.05 * (1.0 - fade(t, 0.05)))
+        std.f64.tanh(1.9 * std.f64.sin(ph)) * fade(t, 0.30)
+    }
+    air(mut tr, at_beat(b), 0.5, 1.7 * g, (pan, pan), { t => (140.0, 900.0 + 5200.0 * fade(t, 0.05)) }, { t => fade(t, 0.085) }, 60 + (b * 4.0).to_u64())
+    for (m, v) in [(211.0f64, 1.0f64), (347.0, 0.7), (523.0, 0.5), (871.0, 0.35)] { play(mut tr, at_beat(b), 0.7, 0.085 * g * v, pan) { t => std.f64.sin(TAU * m * t) * fade(t, 0.12) } }
+}
+
+/// Asleep: in on one beat, out on the next.
+priv fn snore(mut tr: audio.sfx.Track, b: f64, g: f64) {
+    air(mut tr, at_beat(b), 0.48, 0.50 * g, (0.05, 0.05), { t => (260.0 + 240.0 * t, 900.0 + 900.0 * t) }, { t => std.f64.sin(std.f64.PI * std.f64.min(t / 0.48, 1.0)) }, 8100)
+    air(mut tr, at_beat(b + 1.0), 0.50, 0.38 * g, (0.05, 0.05), { t => (420.0 - 240.0 * t, 2300.0 - 1700.0 * t) }, { t => std.f64.sin(std.f64.PI * std.f64.min(t / 0.5, 1.0)) }, 8200)
+}
+
+priv fn lullaby(mut tr: audio.sfx.Track, b: f64, g: f64) {
+    for (d, n) in [(0.0f64, 83.0f64), (0.5, 79.0), (1.0, 74.0), (1.5, 79.0), (2.0, 81.0), (2.5, 78.0), (3.0, 74.0)] { glass(mut tr, b + d, n, 0.62 * g, if n > 78.5 { 0.35 } else { -0.35 }, 0.34) }
+    pad(mut tr, b, 4.2, [43.0, 50.0, 59.0, 62.0], 1.0 * g)
+}
+
+pub fn score() -> audio.Buffer {
+    let tr = audio.sfx.Track.new(clock().beat_ns(BEATS), 48000u32)
+
+    // Asleep, and a finger on the lips.
+    lullaby(mut tr, 0.0, 1.0)
+    for i in 0..2 { snore(mut tr, i.to_f64() * 2.0, 1.0) }
+    air(mut tr, at_beat(0.86), 0.42, 0.9, (-0.1, 0.1), { _t => (2600.0, 9000.0) }, { t => std.f64.min(1.0, t * 14.0) * fade(t, 0.16) }, 909)
+
+    // Without it: typing, two weights, and an engine that never stops.
+    for i in 0..6 { key(mut tr, 4.02 + i.to_f64() * 0.075, 0.8, i) }
+    for (b, g) in [(5.0f64, 1.0f64), (6.0, 0.85)] {
+        play(mut tr, at_beat(b - 0.5), 0.25, 0.11 * g, 0.2) { t => std.f64.sin(TAU * (1500.0 * t - 2100.0 * t * t)) * t * 4.0 }
+        slam(mut tr, b, g, if b < 5.5 { 0.1 } else { 0.5 })
+    }
+    for i in 0..16 {
+        let b = 6.0 + i.to_f64() * 0.25
+        if i % 4 == 0 { kick(mut tr, b, 0.8) }
+        bass(mut tr, b, 0.11, if i % 8 < 6 { 28.0 } else { 29.0 }, 0.95)
+        if i % 2 == 1 { hat(mut tr, b, 0.30, false) }
+    }
+    play(mut tr, at_beat(6.0), 2.0, 0.16, 0.0) { t => (std.f64.sin(TAU * 82.4 * t) + 0.5 * std.f64.sin(TAU * 123.8 * t) + 0.3 * std.f64.sin(TAU * 247.0 * t)) * std.f64.min(1.0, t * 3.0) * std.f64.min(1.0, (2.0 - t) * 5.0) }
+    stamp(mut tr, 8.0, 0.55)
+    for (b, n) in [(8.0f64, 70.0f64), (8.5, 69.0), (9.0, 64.0)] { glass(mut tr, b, n, 0.75, 0.0, 0.16) }
+    riser(mut tr, 9.0, 1.0, 0.7)
+
+    // The groove: the name to the call, the server's part, then the configuration to the end.
+    let root: [f64; 10] = [31.0, 31.0, 28.0, 36.0, 38.0, 31.0, 28.0, 36.0, 38.0, 31.0]
+    for i in 0..108 {
+        let b = 10.0 + i.to_f64() * 0.25
+        let on = (b >= 10.0 && b < 14.0) || (b >= 17.0 && b < 20.0) || (b >= 23.0 && b < 37.2)
+        if !on { continue }
+        let full = b >= 17.0
+        let n = root[(b / 4.0).to_u64() % 10]
+        let s = i % 4
+        if s == 0 { kick(mut tr, b, 0.9) }
+        if full && i % 8 == 4 { clap(mut tr, b, 0.42) }
+        if s == 2 { hat(mut tr, b, 0.36, true); bass(mut tr, b, 0.22, n, 0.95) } else if s != 0 && full { hat(mut tr, b, 0.18, false) }
+        if s == 3 { bass(mut tr, b, 0.12, n + 12.0, 0.5) }
+    }
+    stamp(mut tr, 10.0, 1.0)
+    pad(mut tr, 10.0, 3.0, [43.0, 55.0, 62.0, 67.0, 71.0], 1.2)
+    twang(mut tr, 10.9, 55.0, 0.8, 0.5)
+    for (b, n) in [(11.0f64, 79.0f64), (11.5, 83.0), (12.0, 86.0), (12.5, 83.0)] { glass(mut tr, b, n, 0.6, 0.3, 0.22) }
+
+    // The call: down the wire, awake, stretched, away.
+    for i in 0..8 { glass(mut tr, 14.0 + i.to_f64() * 0.125, 67.0 + [0.0f64, 2.0, 4.0, 7.0, 9.0, 12.0, 14.0, 16.0][i], 0.55, -0.7 + 0.1 * i.to_f64(), 0.06) }
+    for (d, f0) in [(0.0f64, 880.0f64), (0.09, 1320.0)] { play(mut tr, at_beat(15.0) + d, 0.12, 0.20, 0.0) { t => std.f64.sin(TAU * (f0 * t + 900.0 * t * t)) * fade(t, 0.04) } }
+    play(mut tr, at_beat(15.35), 0.33, 0.15, 0.0) { t => std.f64.tanh(2.2 * std.f64.sin(TAU * (92.0 * t + 150.0 * t * t))) * (0.45 + 0.55 * std.f64.sin(TAU * 31.0 * t)) * std.f64.min(1.0, t * 9.0) }
+    twang(mut tr, 16.0, 43.0, 1.5, 0.9)
+    air(mut tr, at_beat(16.0), 0.5, 0.9, (-0.1, 0.7), { t => (500.0 + 2200.0 * t, 2600.0 + 7000.0 * t) }, { t => std.f64.sin(std.f64.PI * std.f64.min(t / 0.5, 1.0)) }, 1600)
+    stamp(mut tr, 17.0, 0.95)
+    play(mut tr, at_beat(17.0), 0.55, 0.16, 0.5) { t => (std.f64.sin(TAU * (90.0 * t + 210.0 * t * t)) + 0.4 * std.f64.sin(TAU * (180.0 * t + 420.0 * t * t))) * std.f64.min(1.0, t * 8.0) * std.f64.min(1.0, (0.55 - t) * 6.0) }
+    for (b, n) in [(17.0f64, 79.0f64), (17.25, 83.0), (17.5, 86.0), (17.75, 91.0)] { glass(mut tr, b, n, 0.8, 0.5, 0.20) }
+    pad(mut tr, 17.0, 3.0, [36.0, 55.0, 60.0, 64.0, 67.0], 1.1)
+    twang(mut tr, 18.0, 62.0, 0.6, 0.3)
+    twang(mut tr, 18.75, 47.0, 1.1, 0.7)
+    for i in 0..8 { glass(mut tr, 19.0 + i.to_f64() * 0.115, 91.0 - [0.0f64, 3.0, 5.0, 8.0, 10.0, 12.0, 15.0, 17.0][i], 0.50, 0.2 - 0.12 * i.to_f64(), 0.06) }
+    for (b, n) in [(19.92f64, 83.0f64), (20.06, 91.0)] { glass(mut tr, b, n, 0.95, -0.6, 0.24) }
+    // Lights out.
+    lullaby(mut tr, 20.0, 0.75)
+    play(mut tr, at_beat(21.0), 0.6, 0.13, 0.5) { t => (std.f64.sin(TAU * (290.0 * t - 190.0 * t * t)) + 0.3 * std.f64.sin(TAU * (580.0 * t - 380.0 * t * t))) * std.f64.min(1.0, t * 12.0) * std.f64.min(1.0, (0.6 - t) * 3.0) }
+    snore(mut tr, 21.0, 0.9)
+
+    // One change.
+    for i in 0..5 { key(mut tr, 23.1 + i.to_f64() * 0.11, 0.5, i + 20) }
+    stamp(mut tr, 24.0, 0.6)
+    for i in 0..9 { key(mut tr, 24.5 + i.to_f64() * 0.07, 0.8, i + 40) }
+    pad(mut tr, 23.0, 4.0, [43.0, 55.0, 59.0, 62.0], 0.9)
+    for (b, n) in [(24.0f64, 74.0f64), (24.75, 79.0), (25.5, 83.0), (26.25, 86.0)] { glass(mut tr, b, n, 0.65, 0.3, 0.2) }
+
+    // Five rows: up, and down to almost nothing.
+    pad(mut tr, 27.0, 6.0, [36.0, 52.0, 60.0, 67.0], 0.9)
+    for i in 0..5 {
+        let b = 27.5 + i.to_f64() * 0.75
+        let n = [67.0f64, 71.0, 74.0, 76.0, 79.0][i]
+        play(mut tr, at_beat(b), 0.2, 0.10, -0.3) { t => std.f64.sin(TAU * (hz(n) * t + 900.0 * t * t)) * std.f64.min(1.0, t * 20.0) }
+        play(mut tr, at_beat(b + 0.42), 0.26, 0.15, 0.3) { t => std.f64.sin(TAU * (hz(n + 12.0) * t - 1100.0 * t * t)) * fade(t, 0.09) }
+        glass(mut tr, b + 0.42, n + 12.0, 0.55, 0.4, 0.14)
+    }
+
+    // The end is the beginning.
+    riser(mut tr, 32.0, 1.0, 0.5)
+    stamp(mut tr, 33.0, 1.0)
+    stamp(mut tr, 34.0, 0.6)
+    pad(mut tr, 33.0, 4.0, [43.0, 55.0, 62.0, 67.0, 71.0], 1.3)
+    for (b, n) in [(33.0f64, 79.0f64), (33.5, 83.0), (34.0, 86.0), (34.5, 91.0), (35.0, 90.0), (35.75, 86.0), (36.0, 83.0), (36.5, 79.0)] { glass(mut tr, b, n, 0.75, if n > 84.0 { 0.4 } else { -0.3 }, 0.26) }
+    // Pulled away, a fall, and the hammock again.
+    air(mut tr, at_beat(37.5), 0.34, 1.1, (0.0, 0.0), { t => (500.0 + 3800.0 * t, 2200.0 + 16000.0 * t) }, { t => std.f64.min(1.0, t * 9.0) * std.f64.min(1.0, (0.34 - t) * 8.0) }, 3737)
+    play(mut tr, at_beat(37.75), 0.42, 0.085, 0.1) { t => std.f64.sin(TAU * (1350.0 * t - 1150.0 * t * t)) * std.f64.min(1.0, t * 12.0) }
+    twang(mut tr, 38.6, 43.0, 1.2, 0.8)
+    for (b, n) in [(39.0f64, 74.0f64), (39.25, 78.0), (39.5, 81.0)] { glass(mut tr, b, n, 0.6, -0.2, 0.3) }
+
+    clean(mut tr)
+    tr.master_loop(-15.0, -1.6, 400.0)
+}
+
+priv fn clean(mut tr: audio.sfx.Track) {
+    let k = std.f64.exp(-TAU * 32.0 / SR)
+    for side in 0..2 {
+        let x0: f64 = 0.0
+        let y0: f64 = 0.0
+        for lap in 0..2 {
+            for i in 0..tr.frames() {
+                let x = tr.samples[i * 2 + side].to_f64()
+                let y = k * (y0 + x - x0)
+                x0 = x
+                y0 = y
+                if lap == 1 { tr.samples[i * 2 + side] = y.to_f32() }
+            }
+        }
+    }
+}

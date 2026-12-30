@@ -1,0 +1,272 @@
+/// Colors, the brush stroke, the drop, the wire, the server rack and the bars.
+namespace bloodshot.mcp_lazy
+
+pub const INK: ui.Color = ui.Color.srgb(12u8, 12u8, 12u8, 1.0)
+pub const PANEL: ui.Color = ui.Color.srgb(22u8, 20u8, 19u8, 1.0)
+pub const LINE: ui.Color = ui.Color.srgb(58u8, 54u8, 52u8, 1.0)
+pub const CRIMSON: ui.Color = ui.Color.srgb(220u8, 31u8, 58u8, 1.0)
+pub const LIVE: ui.Color = ui.Color.srgb(255u8, 84u8, 104u8, 1.0)
+pub const BONE: ui.Color = ui.Color.srgb(242u8, 242u8, 242u8, 1.0)
+pub const GREY: ui.Color = ui.Color.srgb(150u8, 146u8, 143u8, 1.0)
+
+/// Shared by every kernel: value noise, the ordered dither and source-over on BGRA bytes.
+priv const COMMON_MSL: str = "
+inline float ml_n(float x, float s) {
+    float i = floor(x), f = x - i; f = f * f * (3.0f - 2.0f * f);
+    float a = bm_u01(bm_hash32(uint(int(i) + 4096) * 1973u + uint(s) * 9277u));
+    float b = bm_u01(bm_hash32(uint(int(i) + 4097) * 1973u + uint(s) * 9277u));
+    return mix(a, b, f);
+}
+inline float ml_bayer(uint2 p) {
+    uint m = 0u;
+    for (uint i = 0u; i < 3u; i++) { uint a = (p.x >> (2u - i)) & 1u, b = (p.y >> (2u - i)) & 1u; m |= (((a ^ b) << 1u) | b) << (2u * i); }
+    return (float(m) + 0.5f) / 64.0f;
+}
+inline void ml_over(device uchar4 *img, uint k, float3 c, float a) {
+    if (a <= 0.003f) return;
+    float4 o = float4(img[k].z, img[k].y, img[k].x, img[k].w) / 255.0f;
+    float4 n = float4(c * a + o.rgb * (1.0f - a), a + o.w * (1.0f - a));
+    n = clamp(n, 0.0f, 1.0f);
+    img[k] = uchar4(uchar(n.z * 255.0f + 0.5f), uchar(n.y * 255.0f + 0.5f), uchar(n.x * 255.0f + 0.5f), uchar(n.w * 255.0f + 0.5f));
+}
+"
+
+/// A crimson brush stroke inside the rect, left to right. 0 progress, 1 seed, 2..4 color, 5 margin, 6 edge wobble.
+priv const BRUSH_MSL: str = "
+kernel void brush(device uchar4 *img [[buffer(0)]], constant BmCustomUni &u [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= u.rw || gid.y >= u.rh) return;
+    uint gx = u.x0 + gid.x, gy = u.y0 + gid.y;
+    if (gx >= u.w || gy >= u.h) return;
+    float px = 1.0f / max(u.scale * u.zoom, 0.01f);
+    float2 lo = float2((float(gx) + 0.5f) / u.scale - u.rx, (float(gy) + 0.5f) / u.scale - u.ry);
+    float m = u.params[5], s = u.params[1], amp = u.params[6];
+    float w = u.rw_pt - 2.0f * m, h = u.rh_pt - 2.0f * m;
+    float x = lo.x - m, y = lo.y - m;
+    float cerda = floor(y / 1.7f);
+    float r1 = bm_u01(bm_hash32(uint(int(cerda) + 512) * 7919u + uint(s) * 131u));
+    float r2 = bm_u01(bm_hash32(uint(int(cerda) + 512) * 6101u + uint(s) * 977u));
+    float ini = (ml_n(y / 6.0f, s + 5.0f) - 0.65f) * m * 1.05f + (r1 - 0.5f) * m * 0.5f;
+    float fim = u.params[0] * (w + m * 0.7f) - m * 0.6f + (ml_n(y / 7.0f, s + 9.0f) - 0.6f) * m * 1.3f + (r2 - 0.5f) * m * 0.7f;
+    float cima = (ml_n(x / 34.0f, s) - 0.5f) * amp * 2.0f + (ml_n(x / 5.0f, s + 1.0f) - 0.5f) * amp;
+    float baixo = h + (ml_n(x / 29.0f, s + 2.0f) - 0.5f) * amp * 2.0f + (ml_n(x / 4.0f, s + 3.0f) - 0.5f) * amp;
+    float d = min(min(x - ini, fim - x), min(y - cima, baixo - y));
+    float a = clamp(d / px + 0.5f, 0.0f, 1.0f);
+    float seco = smoothstep(0.80f, 1.0f, x / max(w, 1.0f));
+    float risco = ml_n(x / 26.0f + r1 * 40.0f, s + cerda * 3.0f + 700.0f);
+    if (risco * seco > 0.60f) a *= 1.0f - smoothstep(0.60f, 0.66f, risco * seco);
+    ml_over(img, gy * u.stride + gx, float3(u.params[2], u.params[3], u.params[4]), a * clamp(u.alpha, 0.0f, 1.0f));
+}
+"
+
+/// The room: two soft pools of light in dots over near-black. In 1080p pixels.
+/// 0,1 center; 2 radius; 3 strength; 4 dot; 5..8 the same for the second pool.
+priv const ROOM_MSL: str = "
+kernel void room(device uchar4 *img [[buffer(0)]], constant BmCustomUni &u [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= u.rw || gid.y >= u.rh) return;
+    uint gx = u.x0 + gid.x, gy = u.y0 + gid.y;
+    if (gx >= u.w || gy >= u.h) return;
+    float e = float(u.w) / 1920.0f, lado = max(floor(u.params[4] * e + 0.5f), 1.0f);
+    float2 p = float2(gx, gy), cel = floor(p / lado), c = (cel + 0.5f) * lado / e;
+    float g = clamp(1.0f - length((c - float2(u.params[0], u.params[1])) * float2(1.0f, 1.35f)) / max(u.params[2], 1.0f), 0.0f, 1.0f);
+    float h = clamp(1.0f - length((c - float2(u.params[5], u.params[6])) * float2(1.0f, 1.35f)) / max(u.params[7], 1.0f), 0.0f, 1.0f);
+    float luz = u.params[3] * g * g + u.params[8] * h * h;
+    float2 dentro = fmod(p, lado);
+    bool miolo = lado < 3.0f || (dentro.x < lado - max(1.0f, floor(lado * 0.3f)) && dentro.y < lado - max(1.0f, floor(lado * 0.3f)));
+    float3 cor = float3(12.0f, 12.0f, 12.0f) / 255.0f;
+    if (luz > ml_bayer(uint2(cel) & 7u) && miolo) cor = mix(float3(0.27f, 0.02f, 0.07f), float3(0.52f, 0.05f, 0.12f), clamp(luz * 1.2f - 0.2f, 0.0f, 1.0f));
+    img[gy * u.stride + gx] = uchar4(uchar(cor.z * 255.0f + 0.5f), uchar(cor.y * 255.0f + 0.5f), uchar(cor.x * 255.0f + 0.5f), 255);
+}
+"
+
+/// The drop, shaded in dots, with a face. In 1080p pixels.
+/// 0,1 center; 2 radius; 3 stretch along its axis; 4 rotation; 5 eyes open 0..1; 6,7 gaze; 8 light; 9 dot; 10 mouth open 0..1.
+priv const DROP_MSL: str = "
+inline float ml_arc(float2 q, float2 c, float w, float k, float t) {
+    float x = (q.x - c.x) / w;
+    if (abs(x) > 1.0f) return length(q - float2(c.x + sign(x) * w, c.y)) - t;
+    return abs(q.y - (c.y + k * (1.0f - x * x))) - t;
+}
+kernel void drop(device uchar4 *img [[buffer(0)]], constant BmCustomUni &u [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= u.rw || gid.y >= u.rh) return;
+    uint gx = u.x0 + gid.x, gy = u.y0 + gid.y;
+    if (gx >= u.w || gy >= u.h) return;
+    float e = float(u.w) / 1920.0f, r = max(u.params[2], 1.0f), st = u.params[3];
+    float ca = cos(u.params[4]), sa = sin(u.params[4]);
+    float2 d = (float2(gx, gy) + 0.5f) / e - float2(u.params[0], u.params[1]);
+    if (abs(d.x) > r * 3.2f || abs(d.y) > r * 3.2f) return;
+    float2 q = float2(ca * d.x + sa * d.y, -sa * d.x + ca * d.y) / r;
+    q = float2(q.x * sqrt(st), q.y / st);
+    float px = 1.0f / (r * e), alt = -q.y;
+    if (alt < -1.02f || alt > 1.80f) return;
+    float a0 = 0.0f, a1 = 3.14159265f, am = 1.5f, up = 0.0f;
+    for (int i = 0; i < 16; i++) { am = 0.5f * (a0 + a1); up = 0.5f * (1.0f - cos(am)); float y = -cos(am) * 0.96f + 0.78f * pow(up, 5.0f); if (y < alt) a0 = am; else a1 = am; }
+    float larg = 1.04f * sin(am) * (1.0f - 0.5f * pow(up, 3.0f));
+    float slope = clamp(0.45f + 0.55f * sin(am), 0.4f, 1.0f);
+    float cob = clamp((larg - abs(q.x)) * slope / px + 0.5f, 0.0f, 1.0f);
+    if (cob <= 0.0f) return;
+    float nx = clamp(q.x / max(larg, 0.001f), -1.0f, 1.0f), ny = cos(am) * 0.9f;
+    float nz = sqrt(max(1.0f - nx * nx * 0.92f - ny * ny * 0.4f, 0.0f));
+    float2 nw = float2(ca * nx - sa * ny, sa * nx + ca * ny);
+    float dif = clamp(dot(normalize(float3(nw, nz)), normalize(float3(-0.52f, -0.62f, 0.62f))), 0.0f, 1.0f);
+    float lado = max(floor(u.params[9] * e + 0.5f), 1.0f);
+    float lim = ml_bayer(uint2(floor(float2(gx, gy) / lado)) & 7u);
+    float luz = u.params[8] * (0.16f + 1.02f * dif * dif);
+    float3 fundo = float3(0.40f, 0.02f, 0.10f), carne = float3(0.863f, 0.122f, 0.227f), brilho = float3(1.0f, 0.62f, 0.66f);
+    float3 cor = luz > lim ? carne : fundo;
+    if (dif > 0.93f && (dif - 0.93f) / 0.07f > lim) cor = brilho;
+    ml_over(img, gy * u.stride + gx, cor, cob * u.alpha);
+    float open = clamp(u.params[5], 0.0f, 1.0f);
+    float2 g = float2(u.params[6], u.params[7]);
+    float3 tinta = float3(0.047f);
+    for (int i = -1; i <= 1; i += 2) {
+        float2 c = float2(float(i) * 0.38f, 0.02f) + g;
+        float2 k = (q - c) / float2(0.155f, 0.03f + 0.21f * open);
+        float olho = (1.0f - length(k)) * (0.03f + 0.10f * open);
+        float dorme = -ml_arc(q, c + float2(0.0f, 0.01f), 0.20f, 0.10f, 0.040f);
+        float f = open > 0.12f ? olho : dorme;
+        ml_over(img, gy * u.stride + gx, tinta, clamp(f / px + 0.5f, 0.0f, 1.0f) * cob * u.alpha);
+        if (open > 0.5f) ml_over(img, gy * u.stride + gx, float3(0.95f), clamp((0.055f - length(q - c - float2(-0.045f, -0.09f))) / px + 0.5f, 0.0f, 1.0f) * u.alpha);
+    }
+    float2 bc = float2(0.0f, 0.33f) + g;
+    float o = clamp(u.params[10], 0.0f, 1.0f);
+    float boca = o > 0.1f ? (1.0f - length((q - bc) / float2(0.07f + 0.025f * o, 0.025f + 0.09f * o))) * 0.05f : -ml_arc(q, bc, 0.095f, 0.055f, 0.030f);
+    ml_over(img, gy * u.stride + gx, tinta, clamp(boca / px + 0.5f, 0.0f, 1.0f) * cob * u.alpha);
+}
+"
+
+/// The wire. In points. 0,1 one end; 2,3 the other; 4 sag; 5 where it is pressed; 6 how deep; 7 half width; 8 bead position; 9 bead strength; 10 shake.
+priv const WIRE_MSL: str = "
+inline float ml_wire(float v, constant BmCustomUni &u) {
+    float k = (v - u.params[5]) / 0.085f;
+    return mix(u.params[1], u.params[3], v) + u.params[4] * 4.0f * v * (1.0f - v) + u.params[6] * exp(-k * k) + u.params[10] * sin(v * 9.4247780f) * sin(v * 3.14159265f);
+}
+kernel void wire(device uchar4 *img [[buffer(0)]], constant BmCustomUni &u [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= u.rw || gid.y >= u.rh) return;
+    uint gx = u.x0 + gid.x, gy = u.y0 + gid.y;
+    if (gx >= u.w || gy >= u.h) return;
+    float2 p = (float2(gx, gy) + 0.5f) / u.scale;
+    float span = u.params[2] - u.params[0], v = (p.x - u.params[0]) / span;
+    if (v < 0.0f || v > 1.0f) return;
+    float y = ml_wire(v, u), dy = (ml_wire(v + 0.002f, u) - ml_wire(v - 0.002f, u)) / (0.004f * span);
+    float d = abs(p.y - y) / sqrt(1.0f + dy * dy);
+    float q = (v - u.params[8]) * span / 26.0f, conta = u.params[9] * exp(-q * q);
+    float a = clamp((u.params[7] * (1.0f + 1.1f * conta) - d) * u.scale + 0.5f, 0.0f, 1.0f);
+    ml_over(img, gy * u.stride + gx, mix(float3(0.80f, 0.79f, 0.78f), float3(1.0f, 0.33f, 0.41f), clamp(conta * 1.4f, 0.0f, 1.0f)), a * u.alpha);
+}
+"
+
+/// A server: rows that fill with red dots from the bottom as it runs, and show hatching while it does not.
+/// 0 how much of it runs; 1 rows; 2 seed; 3 beat; 4 dot.
+priv const RACK_MSL: str = "
+kernel void rack(device uchar4 *img [[buffer(0)]], constant BmCustomUni &u [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= u.rw || gid.y >= u.rh) return;
+    uint gx = u.x0 + gid.x, gy = u.y0 + gid.y;
+    if (gx >= u.w || gy >= u.h) return;
+    float2 lo = float2((float(gx) + 0.5f) / u.scale - u.rx, (float(gy) + 0.5f) / u.scale - u.ry);
+    float n = max(u.params[1], 1.0f), alto = u.rh_pt / n, lin = floor(lo.y / alto), y = lo.y - lin * alto;
+    float m = 3.0f;
+    if (lin >= n || y < m || y > alto - m || lo.x < m || lo.x > u.rw_pt - m) return;
+    float vivo = clamp(u.params[0] * n - (n - 1.0f - lin), 0.0f, 1.0f);
+    float lado = max(floor(u.params[4] * float(u.w) / 1920.0f + 0.5f), 1.0f);
+    float2 cel = floor(float2(gx, gy) / lado);
+    float3 cor = float3(0.105f, 0.098f, 0.094f);
+    if (fmod(lo.x + lo.y, 6.0f) < 1.1f) cor = float3(0.20f, 0.19f, 0.185f);
+    float x = lo.x / u.rw_pt;
+    if (vivo > 0.0f && x < vivo * 1.02f) {
+        float onda = 0.52f + 0.34f * sin(x * 9.0f - u.params[3] * 3.14159265f + lin * 1.7f + u.params[2]) + 0.16f * ml_n(x * 11.0f + lin * 7.0f, u.params[2] + 3.0f);
+        cor = onda > ml_bayer(uint2(cel) & 7u) ? float3(0.863f, 0.122f, 0.227f) : float3(0.36f, 0.018f, 0.085f);
+    }
+    float led = 2.6f - length(float2(lo.x - (u.rw_pt - 13.0f), y - alto * 0.5f));
+    if (led > -2.0f) { cor = mix(cor, float3(0.05f), clamp(led + 2.0f, 0.0f, 1.0f)); cor = mix(cor, vivo > 0.5f ? float3(1.0f, 0.95f, 0.94f) : float3(0.30f, 0.28f, 0.27f), clamp(led * u.scale + 0.5f, 0.0f, 1.0f)); }
+    ml_over(img, gy * u.stride + gx, cor, u.alpha);
+}
+"
+
+/// A bar: red dots up to 0, hatching up to 1 (fractions of the width). 2 dot; 3 beat.
+priv const BAR_MSL: str = "
+kernel void bar(device uchar4 *img [[buffer(0)]], constant BmCustomUni &u [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= u.rw || gid.y >= u.rh) return;
+    uint gx = u.x0 + gid.x, gy = u.y0 + gid.y;
+    if (gx >= u.w || gy >= u.h) return;
+    float2 lo = float2((float(gx) + 0.5f) / u.scale - u.rx, (float(gy) + 0.5f) / u.scale - u.ry);
+    float x = lo.x / u.rw_pt;
+    float lado = max(floor(u.params[2] * float(u.w) / 1920.0f + 0.5f), 1.0f);
+    if (x < u.params[0]) {
+        float onda = 0.74f + 0.2f * sin(lo.x * 0.05f + lo.y * 0.21f - u.params[3] * 1.5707963f);
+        float3 c = onda > ml_bayer(uint2(floor(float2(gx, gy) / lado)) & 7u) ? float3(0.863f, 0.122f, 0.227f) : float3(0.42f, 0.02f, 0.10f);
+        ml_over(img, gy * u.stride + gx, c, u.alpha);
+    } else if (x < u.params[1] && fmod(lo.x + lo.y, 5.0f) < 1.15f) ml_over(img, gy * u.stride + gx, float3(0.40f, 0.385f, 0.375f), u.alpha);
+}
+"
+
+@derive(Copy)
+pub struct Inks { pub brush: bloodshot.gpu.ShaderId, pub room: bloodshot.gpu.ShaderId, pub drop: bloodshot.gpu.ShaderId, pub wire: bloodshot.gpu.ShaderId, pub rack: bloodshot.gpu.ShaderId, pub bar: bloodshot.gpu.ShaderId }
+
+pub fn Inks.new(mut table: bloodshot.gpu.ShaderTable) -> Inks fails { bloodshot.Error } {
+    Inks {
+        brush: table.add(bloodshot.gpu.CustomShaderSpec { id: 0u32, name: "brush", entry: "brush", msl: "$COMMON_MSL$BRUSH_MSL" })?
+        room: table.add(bloodshot.gpu.CustomShaderSpec { id: 0u32, name: "room", entry: "room", msl: "$COMMON_MSL$ROOM_MSL" })?
+        drop: table.add(bloodshot.gpu.CustomShaderSpec { id: 0u32, name: "drop", entry: "drop", msl: "$COMMON_MSL$DROP_MSL" })?
+        wire: table.add(bloodshot.gpu.CustomShaderSpec { id: 0u32, name: "wire", entry: "wire", msl: "$COMMON_MSL$WIRE_MSL" })?
+        rack: table.add(bloodshot.gpu.CustomShaderSpec { id: 0u32, name: "rack", entry: "rack", msl: "$COMMON_MSL$RACK_MSL" })?
+        bar: table.add(bloodshot.gpu.CustomShaderSpec { id: 0u32, name: "bar", entry: "bar", msl: "$COMMON_MSL$BAR_MSL" })?
+    }
+}
+
+pub fn flat(mut v: ui.View<bloodshot.PreviewMsg>, key: str, r: ui.Rect, fill: ui.Color, radius: f32) {
+    if r.w > 0.2 && r.h > 0.2 { let _ = bloodshot.draw_panel(mut v, key, r, bloodshot.PanelSpec { radius, fill }) }
+}
+
+/// Points of the film, turned into the 1080p pixels the room and the drop use.
+@derive(Copy)
+pub struct Light { pub x: f32 = 480.0, pub y: f32 = 270.0, pub r: f32 = 420.0, pub k: f32 = 0.35, pub x2: f32 = 0.0, pub y2: f32 = 0.0, pub r2: f32 = 1.0, pub k2: f32 = 0.0 }
+
+pub fn Inks.lit(t: Inks, mut st: bloodshot.Stage, l: Light) {
+    let q = bloodshot.gpu.CustomParams.zero().vec4(0, l.x * 2.0, l.y * 2.0, l.r * 2.0, l.k).vec4(4, 5.0, l.x2 * 2.0, l.y2 * 2.0, l.r2 * 2.0).set(8, l.k2)
+    st.shader(st.canvas, t.room.stamp(q), 0.0, 1.0)
+}
+
+@derive(Copy)
+pub struct Stroke { pub seed: f32 = 1.0, pub bright: bool = false, pub margin: f32 = 12.0, pub wobble: f32 = 2.0 }
+
+pub fn Inks.stroke(t: Inks, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, r: ui.Rect, go: f32, s: Stroke) {
+    if go <= 0.0 { return }
+    let m = s.margin
+    // The contrast check reads panels, not brushwork: a plain core of the same color lies under it.
+    flat(mut v, "core${s.seed}", ui.Rect.new(r.x + 5.0, r.y + 4.0, std.f32.max((r.w - 22.0) * ui.clamp01(go) - 8.0, 0.0), r.h - 8.0), if s.bright { LIVE } else { CRIMSON }, 0.0)
+    let (cr, cg, cb): (f32, f32, f32) = if s.bright { (1.0, 0.329, 0.408) } else { (0.863, 0.122, 0.227) }
+    let p = bloodshot.gpu.CustomParams.zero().vec4(0, ui.clamp01(go), s.seed, cr, cg).vec4(4, cb, m, s.wobble, 0.0)
+    st.shader(ui.Rect.new(r.x - m, r.y - m, r.w + 2.0 * m, r.h + 2.0 * m), t.brush.stamp(p), 0.0, 1.0)
+}
+
+@derive(Copy)
+pub struct Drop { pub x: f32 = 480.0, pub y: f32 = 270.0, pub r: f32 = 40.0, pub stretch: f32 = 1.0, pub turn: f32 = 0.0, pub open: f32 = 0.0, pub look_x: f32 = 0.0, pub look_y: f32 = 0.0, pub mouth: f32 = 0.0, pub light: f32 = 1.0 }
+
+pub fn Inks.mascot(t: Inks, mut st: bloodshot.Stage, d: Drop) {
+    let p = bloodshot.gpu.CustomParams.zero().vec4(0, d.x * 2.0, d.y * 2.0, d.r * 2.0, d.stretch).vec4(4, d.turn, d.open, d.look_x, d.look_y).vec4(8, d.light, 3.0, d.mouth, 0.0)
+    st.shader(st.canvas, t.drop.stamp(p), 0.0, 1.0)
+}
+
+/// The line between the agent and the server, and the hammock of the drop.
+@derive(Copy)
+pub struct Wire { pub ax: f32, pub ay: f32, pub bx: f32, pub by: f32, pub sag: f32, pub at: f32 = 0.5, pub press: f32 = 0.0, pub bead: f32 = -1.0, pub glow: f32 = 0.0, pub shake: f32 = 0.0 }
+
+pub fn Wire.x(w: Wire, v: f32) -> f32 { w.ax + (w.bx - w.ax) * v }
+pub fn Wire.y(w: Wire, v: f32) -> f32 {
+    let k = (v - w.at) / 0.085
+    w.ay + (w.by - w.ay) * v + w.sag * 4.0 * v * (1.0 - v) + w.press * std.f32.exp(-k * k) + w.shake * std.f32.sin(v * 9.424778) * std.f32.sin(v * std.f32.PI)
+}
+pub fn Inks.line(t: Inks, mut st: bloodshot.Stage, w: Wire) {
+    let p = bloodshot.gpu.CustomParams.zero().vec4(0, w.ax, w.ay, w.bx, w.by).vec4(4, w.sag, w.at, w.press, 1.35).vec4(8, w.bead, w.glow, w.shake, 0.0)
+    st.shader(st.canvas, t.wire.stamp(p), 0.0, 1.0)
+}
+
+pub fn Inks.server(t: Inks, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, r: ui.Rect, rows: f32, on: f32, beat: f32, seed: f32) {
+    flat(mut v, "${key}e", ui.Rect.new(r.x - 1.2, r.y - 1.2, r.w + 2.4, r.h + 2.4), bloodshot.mix_color(LINE, CRIMSON, ui.clamp01(on)), 5.0)
+    flat(mut v, "${key}b", r, INK, 4.0)
+    st.shader(r, t.rack.stamp(bloodshot.gpu.CustomParams.zero().vec4(0, on, rows, seed, beat).set(4, 3.0)), 0.0, 1.0)
+}
+
+pub fn Inks.gauge(t: Inks, mut st: bloodshot.Stage, r: ui.Rect, red: f32, hatch: f32, beat: f32) {
+    st.shader(r, t.bar.stamp(bloodshot.gpu.CustomParams.zero().vec4(0, red, hatch, 3.0, beat)), 0.0, 1.0)
+}

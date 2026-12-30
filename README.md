@@ -72,6 +72,7 @@ Each task takes about one more model turn, 1 to 2 seconds.
 - **It is per server.** Large lists gain; for a handful of small tools, leave it off.
 - **The client sees one tool, `call_tool`.** Permission rules by tool name, and hints such as read-only, no longer tell the real tools apart. Leave it off for a server whose dangerous tools you approve one by one.
 - **A wrong guess does not reach the server.** An unknown name returns the names. A missing required argument, or one the tool does not have, returns the definition. Before this check Haiku got 46 of 48 right.
+- A server that sends its list in pages keeps its own list.
 - Results pass through untouched, images and errors included.
 - It does not touch the output of shell commands, which is what tools such as `rtk` shorten.
 

@@ -314,6 +314,10 @@ fn Proxy.pass(mut p: Proxy, move call: Call) needs { World } {
         if !p.listing_now("tools/list") { p.ask("tools/list", .None, .Listing("tools/list")) }
         return
     }
+    p.forward(call)
+}
+
+fn Proxy.forward(mut p: Proxy, move call: Call) needs { World } {
     p.ask(call.method, call.params.clone(), .Asked(call.id.clone()))
     call.stage = .Sent(p.child[0].next)
     p.calls.push(call)
@@ -412,7 +416,10 @@ fn Proxy.settle(mut p: Proxy, what: Waiting, answer: Answer) needs { World } {
                     p.calls.push(call)
                     continue
                 }
-                if call.method == method { p.answer_list(call.id, method, answer) } else if p.tools() is .None { p.answer(call.id, answer) } else if !p.on_demand(mut call) { p.pass(call) }
+                if call.method == method { p.answer_list(call.id, method, answer) } else if answer is .Error(_) { p.answer(call.id, answer) } else if p.tools() is .None {
+                    // A list in pages is not kept, so the client saw the real tools and calls them by name.
+                    p.forward(call)
+                } else if !p.on_demand(mut call) { p.pass(call) }
             }
         }
         .Asked(id) => {

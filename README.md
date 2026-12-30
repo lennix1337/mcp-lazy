@@ -13,7 +13,7 @@ Every agent session starts every stdio MCP server in its configuration, and most
 
 On Linux an idle `mcp-lazy` takes about 1 MB. While idle it uses no CPU.
 
-It is one native program with no runtime to install, written in [Blood](https://github.com/anomalyco/blood). It is not related to the npm package of the same name, which reduces context tokens.
+It is one native program with no runtime to install, written in [Blood](https://github.com/anomalyco/blood). It is not related to the npm package of the same name.
 
 ## Install
 
@@ -53,6 +53,28 @@ On Windows a `.cmd` file needs its shell: `["--", "cmd", "/d", "/c", "npx.cmd", 
 |---|---:|---|
 | `--idle-min N` | 10 | Minutes without a call before the server is stopped. |
 | `--request-timeout-min N` | 5 | Minutes a call may take before it gets an error. |
+| `--on-demand-tools` | off | Shows the model two tools instead of the whole list. See below. |
+
+## Fewer tokens: `--on-demand-tools`
+
+A client that puts every tool definition in the prompt pays for all of them on every request. With this option it sees only two tools: `describe_tools`, whose description names the real ones, and `call_tool`. The model reads the names, asks for the definition it needs, and calls it.
+
+Measured on the 47 tools of two real servers, with 12 tasks per run:
+
+| Input tokens per task | Whole list | `--on-demand-tools` | Tasks done right |
+|---|---:|---:|---|
+| Claude Sonnet | 92,000 | 15,000 | 24 of 24 in both |
+| Claude Haiku | 110,000 | 17,000 | 36 of 36, and 24 of 24 |
+
+Each task takes about one more model turn, 1 to 2 seconds.
+
+- **Turn it on only where the client loads every definition.** Claude Code, Codex and others already defer tools on their own. There it saves nothing and adds a step.
+- **It is per server.** Large lists gain; for a handful of small tools, leave it off.
+- **The client sees one tool, `call_tool`.** Permission rules by tool name, and hints such as read-only, no longer tell the real tools apart. Leave it off for a server whose dangerous tools you approve one by one.
+- **A wrong guess does not reach the server.** An unknown name returns the names. A missing required argument, or one the tool does not have, returns the definition. Before this check Haiku got 46 of 48 right.
+- A server that sends its list in pages keeps its own list.
+- Results pass through untouched, images and errors included.
+- It does not touch the output of shell commands, which is what tools such as `rtk` shorten.
 
 ## What to expect
 

@@ -33,8 +33,9 @@ function fixture(t) {
     rmSync(home, { recursive: true, force: true });
   });
 
-  function run({ idle = '10', marker = 'argument with spaces', protocol = initParams.protocolVersion, requestTimeout, initializeDelayMs = 0, version } = {}) {
+  function run({ onDemand = false, idle = '10', marker = 'argument with spaces', protocol = initParams.protocolVersion, requestTimeout, initializeDelayMs = 0, version } = {}) {
     const flags = ['--idle-min', idle];
+    if (onDemand) flags.push('--on-demand-tools');
     if (requestTimeout !== undefined) flags.push('--request-timeout-min', requestTimeout);
     const child = spawn(proxy, [...flags, '--', process.execPath, server, log, marker], {
       cwd: home,
@@ -310,6 +311,30 @@ test('an updated server announces its new lists and replaces the cached ones', o
   later.request(2, 'tools/list');
   assert.equal((await later.next()).result.tools[0].name, 'echo2');
   assert.equal(f.pids().length, 2, 'the next session must read the new lists from the cache');
+});
+
+test('--on-demand-tools shows two tools, describes the real ones and runs them', options, async t => {
+  const f = fixture(t);
+  await f.warm();
+  const client = f.run({ onDemand: true });
+  await client.initialize();
+  const call = async (id, name, args) => {
+    client.request(id, 'tools/call', { name, arguments: args });
+    return (await client.next()).result;
+  };
+  client.request(2, 'tools/list');
+  const { tools } = (await client.next()).result;
+  assert.deepEqual(tools.map(tool => tool.name), ['describe_tools', 'call_tool']);
+  assert.match(tools[0].description, /echo/);
+  assert.match((await call(3, 'describe_tools', { names: ['echo'] })).content[0].text, /"inputSchema":\{"type":"object","properties":\{"text":\{\}\},"required":\["text"\]\}/);
+  assert.equal((await call(4, 'call_tool', { name: 'nope', arguments: {} })).isError, true);
+  const guess = await call(5, 'call_tool', { name: 'echo', arguments: {} });
+  assert.equal(guess.isError, true);
+  assert.match(guess.content[0].text, /"text" is required/);
+  assert.match((await call(7, 'call_tool', { name: 'echo', arguments: { text: 'hi', txt: 1 } })).content[0].text, /no argument "txt"/);
+  assert.equal(f.pids().length, 1, 'none of this may start the server');
+  await call(6, 'call_tool', { name: 'echo', arguments: { text: 'hi' } });
+  assert.deepEqual(f.records().at(-1).params, { name: 'echo', arguments: { text: 'hi' } });
 });
 
 test('an unanswered request times out, lets the child go idle, and is not replayed', options, async t => {

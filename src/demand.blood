@@ -1,0 +1,72 @@
+/// `--on-demand-tools`: the client sees two tools in place of the server's list, and the model asks for a definition when it needs one.
+namespace lazy
+
+const DESCRIBE: str = "describe_tools"
+const CALL: str = "call_tool"
+
+/// The names in a `tools/list` result.
+fn tool_names(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in elements(member(list, "tools") ?? "[]") { out.push(text_member(t, "name") ?? "") }
+    out
+}
+
+/// The two tools that stand for the whole list. A server that already uses one of these names keeps its own list.
+pub fn on_demand_list(list: str, server: str) -> str {
+    let names = tool_names(list)
+    if names.is_empty() || names.contains(DESCRIBE) || names.contains(CALL) { return list.clone() }
+    let first = quoted("Returns the description and arguments of tools of the $server server. Call it before using a tool for the first time. Tools: ${std.text.join(names, ", ")}.")
+    let second = quoted("Runs one tool of the $server server, with the name and arguments that describe_tools gave.")
+    "{\"tools\":[{\"name\":\"$DESCRIBE\",\"description\":$first,\"inputSchema\":{\"type\":\"object\",\"properties\":{\"names\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1}},\"required\":[\"names\"]},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"$CALL\",\"description\":$second,\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"name\",\"arguments\"]}}]}"
+}
+
+fn definition(tool: str) -> str { "{\"name\":${member(tool, "name") ?? "\"\""},\"description\":${member(tool, "description") ?? "\"\""},\"inputSchema\":${member(tool, "inputSchema") ?? "{}"}}" }
+
+/// What shows that the arguments were guessed: a required one left out, or one the tool does not have.
+fn guessed(tool: str, arguments: str) -> str {
+    let schema = member(tool, "inputSchema") ?? "{}"
+    for r in elements(member(schema, "required") ?? "[]") { if member(arguments, plain_text(r)) is .None { return "${quoted(plain_text(r))} is required" } }
+    let more = member(schema, "additionalProperties") ?? "false"
+    let .Some(properties) = member(schema, "properties") else { return "" }
+    if more != "false" { return "" }
+    for k in keys(arguments) { if member(properties, k) is .None { return "there is no argument ${quoted(k)}" } }
+    ""
+}
+
+pub enum Demand { Pass, Rewrite(str), Say(str) }
+
+fn said(text: str, wrong: bool) -> Demand { .Say("{\"content\":[{\"type\":\"text\",\"text\":${quoted(text)}}]${if wrong { ",\"isError\":true" } else { "" }}}") }
+
+/// What to do with a `tools/call`: answer it here, turn it into a call of the real tool, or let it through.
+pub fn on_demand_call(params: str, list: str) -> Demand {
+    let names = tool_names(list)
+    let asked = text_member(params, "name") ?? ""
+    if names.contains(asked) || asked != DESCRIBE && asked != CALL { return .Pass }
+    let given = member(params, "arguments") ?? "{}"
+    let index = "Tools: ${std.text.join(names, ", ")}."
+    if asked == CALL {
+        let name = text_member(given, "name") ?? ""
+        if !names.contains(name) { return said("There is no tool named ${quoted(name)}. $index", true) }
+        // Some models send the arguments as a string of JSON.
+        let written = text_member(given, "arguments") ?? ""
+        let arguments = if written.starts_with("{") && well_formed(written) { written } else { member(given, "arguments") ?? "{}" }
+        // A guess never reaches the server: the model gets the definition it did not ask for.
+        for t in elements(member(list, "tools") ?? "[]") {
+            if (text_member(t, "name") ?? "") != name { continue }
+            let why = guessed(t, arguments)
+            if !why.is_empty() { return said("Not run: $why. ${definition(t)}", true) }
+        }
+        return .Rewrite(with_member(with_member(params, "name", quoted(name)), "arguments", arguments))
+    }
+    let wanted: Vec<str> = []
+    for n in elements(member(given, "names") ?? "[]") { wanted.push(plain_text(n)) }
+    let found: Vec<str> = []
+    let missing: Vec<str> = []
+    for t in elements(member(list, "tools") ?? "[]") {
+        if !wanted.contains(text_member(t, "name") ?? "") { continue }
+        found.push(definition(t))
+    }
+    for w in wanted { if !names.contains(w) { missing.push(w.clone()) } }
+    if found.is_empty() { return said("No tool with that name. $index", true) }
+    said("[${std.text.join(found, ",\n")}]${if missing.is_empty() { "" } else { "\nNot found: ${std.text.join(missing, ", ")}. $index" }}", false)
+}

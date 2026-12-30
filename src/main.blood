@@ -1,7 +1,7 @@
 /// Sits between an MCP client and an expensive server: starts the server only when someone uses it, and stops it after some idle time.
 namespace lazy
 
-const USAGE: str = "Usage: mcp-lazy [--idle-min N] [--request-timeout-min N] -- <command> [args...]"
+const USAGE: str = "Usage: mcp-lazy [--idle-min N] [--request-timeout-min N] [--on-demand-tools] -- <command> [args...]"
 const INTERRUPTED: str = "{\"code\":-32000,\"message\":\"MCP child disconnected; request was not replayed\"}"
 const TIMED_OUT: str = "MCP child request timed out; request was not replayed"
 const VERSION_CHANGED: str = "{\"code\":-32000,\"message\":\"MCP child protocol version changed; reconnect to initialize again\"}"
@@ -9,7 +9,7 @@ const EXIT_CHECK: u64 = 1_000_000_000
 
 pub bundle World = { System, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
 
-struct Options { command: Vec<str>, idle: u64, patience: u64 }
+struct Options { command: Vec<str>, idle: u64, patience: u64, on_demand: bool }
 
 enum Stage { Opening, Ready, Listing(str), Sent(u64) }
 struct Call { id: str, method: str, params: Option<str>, stage: Stage }
@@ -34,10 +34,15 @@ struct Proxy {
 fn error_of(code: str, message: str) -> str { "{\"code\":$code,\"message\":${quoted(message)}}" }
 
 fn read_options(args: Vec<str>) -> Option<Options> {
-    let o = Options { command: [], idle: 600_000_000_000, patience: 300_000_000_000 }
+    let o = Options { command: [], idle: 600_000_000_000, patience: 300_000_000_000, on_demand: false }
     let seen: Vec<str> = []
     let i: u64 = 0
     while i < args.len() && args[i] != "--" {
+        if args[i] == "--on-demand-tools" && !o.on_demand {
+            o.on_demand = true
+            i = i + 1
+            continue
+        }
         if i + 1 >= args.len() || seen.contains(args[i]) { return .None }
         let ms = (std.num.parse_f64(args[i + 1]) ?? 0.0) * 60_000.0
         if !(ms >= 1.0 && ms <= 2_147_483_647.0) { return .None }
@@ -67,6 +72,41 @@ fn Proxy.answer(mut p: Proxy, id: str, answer: Answer) needs { World } {
         .Error(e) => p.refuse(id, e)
         .Result(.Some(r)) => p.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$r}")
         .Result(.None) => p.send("{\"jsonrpc\":\"2.0\",\"id\":$id}")
+    }
+}
+
+/// The answer to a list, reduced to the two tools of `--on-demand-tools` when that was asked for.
+fn Proxy.answer_list(mut p: Proxy, id: str, method: str, answer: Answer) needs { World } {
+    if p.options.on_demand && method == "tools/list" {
+        if answer is .Result(.Some(list)) {
+            if complete_list(method, list) {
+                p.answer(id, .Result(.Some(on_demand_list(list, p.server_name()))))
+                return
+            }
+        }
+    }
+    p.answer(id, answer)
+}
+fn Proxy.server_name(p: Proxy) -> str {
+    if p.known.is_empty() { return "MCP" }
+    text_member(member(p.known[0].initialize, "serverInfo") ?? "{}", "name") ?? "MCP"
+}
+fn Proxy.tools(p: Proxy) -> Option<str> { if p.known.is_empty() { .None } else { p.known[0].list("tools/list") } }
+
+/// Settles a call of the two tools with the list at hand. True when nothing is left to do.
+fn Proxy.on_demand(mut p: Proxy, mut call: Call) -> bool needs { World } {
+    if !p.options.on_demand || call.method != "tools/call" { return false }
+    let .Some(list) = p.tools() else { return false }
+    match on_demand_call(call.params ?? "{}", list) {
+        .Pass => false
+        .Rewrite(params) => {
+            call.params = .Some(params)
+            false
+        }
+        .Say(result) => {
+            p.answer(call.id, .Result(.Some(result)))
+            true
+        }
     }
 }
 
@@ -245,10 +285,11 @@ fn Proxy.route(mut p: Proxy, move call: Call) needs { World } {
     }
     if plain_list(call) {
         if !p.known.is_empty() && p.known[0].list(call.method) is .Some(result) {
-            p.answer(call.id, .Result(.Some(result)))
+            p.answer_list(call.id, call.method, .Result(.Some(result)))
             return
         }
     }
+    if p.on_demand(mut call) { return }
     if p.child_accepted() { p.pass(call) } else {
         call.stage = .Ready
         p.calls.push(call)
@@ -264,6 +305,13 @@ fn Proxy.pass(mut p: Proxy, move call: Call) needs { World } {
     }
     if p.child.is_empty() {
         p.refuse(call.id, INTERRUPTED)
+        return
+    }
+    // The list was dropped by a change in the server: it is asked for again before the call is understood.
+    if p.options.on_demand && call.method == "tools/call" && p.tools() is .None && !p.known.is_empty() && p.known[0].offers("tools/list") {
+        call.stage = .Listing("tools/list")
+        p.calls.push(call)
+        if !p.listing_now("tools/list") { p.ask("tools/list", .None, .Listing("tools/list")) }
         return
     }
     p.ask(call.method, call.params.clone(), .Asked(call.id.clone()))
@@ -359,14 +407,21 @@ fn Proxy.settle(mut p: Proxy, what: Waiting, answer: Answer) needs { World } {
             p.remember(method, answer)
             let waiting = move p.calls
             p.calls = []
-            for call in move waiting { if call.stage is .Listing(m) && m == method { p.answer(call.id, answer) } else { p.calls.push(call) } }
+            for call in move waiting {
+                if !(call.stage is .Listing(m) && m == method) {
+                    p.calls.push(call)
+                    continue
+                }
+                if call.method == method { p.answer_list(call.id, method, answer) } else if p.tools() is .None { p.answer(call.id, answer) } else if !p.on_demand(mut call) { p.pass(call) }
+            }
         }
         .Asked(id) => {
             for i in 0..p.calls.len() {
                 if p.calls[i].id != id { continue }
-                if plain_list(p.calls[i]) { p.remember(p.calls[i].method.clone(), answer) }
+                let method = p.calls[i].method.clone()
+                if plain_list(p.calls[i]) { p.remember(method, answer) }
                 let _ = try p.calls.remove(i)
-                p.answer(id, answer)
+                p.answer_list(id, method, answer)
                 break
             }
         }

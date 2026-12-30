@@ -23,6 +23,27 @@ pub fn member(object: str, key: str) -> Option<str> {
 pub fn text_member(object: str, key: str) -> Option<str> {
     try { .Some(std.json.Cursor.new(bytes_of(object)).field(key)?.as_str()?) } catch { _ => .None }
 }
+/// The items of an array, each exactly as written.
+pub fn elements(array: str) -> Vec<str> {
+    let out: Vec<str> = []
+    try {
+        let walk = std.json.Cursor.new(bytes_of(array))
+        while walk.next_elem()? is .Some(item) { out.push(text_of(item.raw()?)) }
+    } catch { _ => () }
+    out
+}
+/// The names of an object's members.
+pub fn keys(object: str) -> Vec<str> {
+    let out: Vec<str> = []
+    try {
+        let walk = std.json.Cursor.new(bytes_of(object))
+        while walk.next_field()? is .Some(f) { out.push(f.key_str()?) }
+    } catch { _ => () }
+    out
+}
+pub fn plain_text(value: str) -> str {
+    try { std.json.Cursor.new(bytes_of(value)).as_str()? } catch { _ => "" }
+}
 pub fn is_object(value: Option<str>) -> bool { if value is .Some(v) { v.starts_with("{") } else { false } }
 pub fn quoted(text: str) -> str { std.json.encode(text) }
 

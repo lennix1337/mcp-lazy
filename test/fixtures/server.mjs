@@ -39,7 +39,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   } else if (!initialized) {
     throw new Error('request received before the child handshake');
   } else if (method === 'tools/list') {
-    answer({ tools: [{ name: `echo${process.env.MCP_LAZY_FIXTURE_VERSION ?? ''}`, inputSchema: { type: 'object' } }] });
+    answer({ tools: [{ name: `echo${process.env.MCP_LAZY_FIXTURE_VERSION ?? ''}`, inputSchema: { type: 'object', properties: { text: {} }, required: ['text'] } }] });
   } else if (method === 'resources/list') {
     answer({ resources: [{ name: 'fake', uri: 'test://fake' }] });
   } else if (method === 'prompts/list') {

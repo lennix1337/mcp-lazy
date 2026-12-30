@@ -1,0 +1,147 @@
+/// The Linux side: starting the server, the pipes, and the loop that waits on all of them.
+namespace lazy
+
+pub bundle System = { std.os.Libc, std.sys.ProcSys }
+
+/// A process in its own group, so that ending it takes everything it started.
+pub struct Wire { pid: i32, input: i32, output: i32 }
+
+fn spawn_with(path: str, argv: Vec<str>, input: i32, output: i32) -> i32 needs { System } fails { std.os.Errno } {
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, input, 0)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, output, 1)
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let _ = std.sys.ProcSys.attrs_init(mut attrs)
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK)
+    let _ = std.sys.ProcSys.attrs_pgroup(mut attrs, 0)
+    let none = std.sys.SigSet { words: [0; 16] }
+    let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut none)
+    let normal = std.sys.SigSet { words: [0; 16] }
+    normal.words[0] = 1 << (std.sys.SIGPIPE - 1).to_u64()
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut normal)
+    let pid = std.sys.SpawnPid { value: 0 }
+    let set = attrs
+    let steps = actions
+    let done = try { std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(steps), .Some(set), argv, std.sys.inherited_env())? }
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    match done {
+        .Ok(0) => pid.value
+        .Ok(code) => fail std.os.Errno { code }
+        .Err(e) => fail e
+    }
+}
+
+/// The serial is only used on Windows.
+pub fn Wire.open(command: Vec<str>, _serial: u64) -> Wire needs { System } fails { std.os.Errno } {
+    let down = std.sys.PipePair { read: -1, write: -1 }
+    let up = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe2(mut down, std.os.O_CLOEXEC)?
+    let _ = std.sys.ProcSys.pipe2(mut up, std.os.O_CLOEXEC)?
+    let born = try { spawn_with(command[0], command, down.read, up.write)? }
+    std.sys.close_raw(down.read)
+    std.sys.close_raw(up.write)
+    match born {
+        .Ok(pid) => {
+            let _ = std.os.Libc.fcntl(down.write, std.os.F_SETFL, std.os.O_NONBLOCK) ?? 0
+            Wire { pid, input: down.write, output: up.read }
+        }
+        .Err(e) => {
+            std.sys.close_raw(down.write)
+            std.sys.close_raw(up.read)
+            fail e
+        }
+    }
+}
+
+/// Kills the whole group and reaps the process.
+pub fn Wire.kill(c: Wire) needs { System } {
+    let _ = std.sys.ProcSys.kill(0 - c.pid, std.sys.SIGKILL)
+    let status = std.sys.SpawnStatus { value: 0 }
+    while true {
+        let done = try { std.sys.ProcSys.wait(c.pid, mut status, 0)? }
+        if done is .Err(e) { if e.code == std.os.EINTR { continue } }
+        break
+    }
+    std.sys.close_raw(c.input)
+    std.sys.close_raw(c.output)
+}
+
+pub fn Wire.gone(w: Wire) -> bool needs { System } { (std.sys.peek_child_exit(w.pid) ?? .None) is .Some(_) }
+
+/// How many bytes went in, zero when the pipe is full; none when the server no longer reads.
+pub fn Wire.send(w: Wire, data: [u8]) -> Option<u64> needs { System } {
+    while true {
+        match try { std.os.Libc.write(w.input, data)? } {
+            .Ok(n) => return .Some(n.to_u64())
+            .Err(e) => if e.code == std.os.EAGAIN { return .Some(0) } else if e.code != std.os.EINTR { return .None }
+        }
+    }
+    .None
+}
+
+/// Reads what is there; false once the other side has closed.
+fn listen(fd: i32, mut into: std.bytes.Bytes) -> bool needs { std.os.Libc } {
+    let room: [u8; 65_536] = [0; 65_536]
+    let n = std.sys.read_raw(fd, mut room) catch { e => return e.code == std.os.EINTR || e.code == std.os.EAGAIN }
+    into.push_bytes(room[0..n])
+    n > 0
+}
+
+fn serve(mut p: Proxy, signals: std.sys.SignalWatcher) needs { World, std.sys.Signals } {
+    let heard = std.bytes.Bytes.new()
+    let bell = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
+    while !p.closed {
+        let ends = std.os.poll_batch(0, std.os.POLLIN)
+        ends.items[1] = std.os.PollFd { fd: bell, events: std.os.POLLIN, revents: 0 }
+        ends.items[2] = std.os.PollFd { fd: -1, events: 0, revents: 0 }
+        ends.items[3] = std.os.PollFd { fd: -1, events: 0, revents: 0 }
+        for c in p.child {
+            ends.items[2] = std.os.PollFd { fd: c.wire.output, events: std.os.POLLIN, revents: 0 }
+            if c.unsent.len() > 0 { ends.items[3] = std.os.PollFd { fd: c.wire.input, events: std.os.POLLOUT, revents: 0 } }
+        }
+        let count = std.os.Libc.poll(mut ends, std.ffi.CNfds.from_u64(4), p.nap()) catch { _ => 0 }
+        if count > 0 {
+            if ends.items[1].revents != 0 { return }
+            if ends.items[3].revents != 0 { for c in mut p.child { c.flush() } }
+            if ends.items[2].revents != 0 {
+                let open = true
+                for c in mut p.child { open = listen(c.wire.output, mut c.heard) }
+                while p.child_line() is .Some(line) { p.from_child(line) }
+                if !open { p.drop_child(INTERRUPTED) }
+            }
+            if ends.items[0].revents != 0 {
+                if !listen(0, mut heard) { return }
+                while next_line(mut heard) is .Some(line) { p.from_client(line) }
+            }
+        }
+        p.expire()
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--help" {
+            std.sys.Stdio.write_out(bytes_of("$USAGE\n")) ?? ()
+            return 0
+        }
+        let .Some(options) = read_options(args) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        std.sys.Process.ignore_sigpipe()
+        let p = Proxy.new(options, std.sys.Env.var("HOME") ?? "")
+        try {
+            let signals = std.sys.Signals.open([.Term, .Int])?
+            defer std.sys.Signals.close(move signals) ?? ()
+            serve(mut p, signals)
+        } catch { _ => {
+            warn("cannot watch signals")
+            return 1
+        } }
+        if p.released() is .Some(c) { c.kill() }
+        0
+    }
+}

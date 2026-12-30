@@ -1,0 +1,40 @@
+/// JSON-RPC messages as text: what the proxy does not care about passes through untouched.
+namespace lazy
+
+pub fn bytes_of(s: str) -> [u8] from { s } { s }
+pub fn text_of(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+pub fn warn(message: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("mcp-lazy: $message") }
+
+pub fn well_formed(text: str) -> bool {
+    try {
+        let c = std.json.Cursor.new(bytes_of(text))
+        c.skip_value()?
+        c.at_end()
+    } catch { _ => false }
+}
+
+/// The value of a member, exactly as written.
+pub fn member(object: str, key: str) -> Option<str> {
+    try {
+        if std.json.Cursor.new(bytes_of(object)).get_field(key)? is .Some(v) { .Some(text_of(v.raw()?)) } else { .None }
+    } catch { _ => .None }
+}
+pub fn text_member(object: str, key: str) -> Option<str> {
+    try { .Some(std.json.Cursor.new(bytes_of(object)).field(key)?.as_str()?) } catch { _ => .None }
+}
+pub fn is_object(value: Option<str>) -> bool { if value is .Some(v) { v.starts_with("{") } else { false } }
+pub fn quoted(text: str) -> str { std.json.encode(text) }
+
+/// The same object, in the same order, with another value in one member.
+pub fn with_member(object: str, key: str, value: str) -> str {
+    let parts: Vec<str> = []
+    try {
+        let walk = std.json.Cursor.new(bytes_of(object))
+        while walk.next_field()? is .Some(f) {
+            let name = f.key_str()?
+            parts.push("${quoted(name)}:${if name == key { value.clone() } else { text_of(f.value.raw()?) }}")
+        }
+    } catch { _ => () }
+    "{${std.text.join(parts, ",")}}"
+}

@@ -1,0 +1,475 @@
+/// Sits between an MCP client and an expensive server: starts the server only when someone uses it, and stops it after some idle time.
+namespace lazy
+
+const USAGE: str = "Usage: mcp-lazy [--idle-min N] [--request-timeout-min N] -- <command> [args...]"
+const INTERRUPTED: str = "{\"code\":-32000,\"message\":\"MCP child disconnected; request was not replayed\"}"
+const TIMED_OUT: str = "MCP child request timed out; request was not replayed"
+const VERSION_CHANGED: str = "{\"code\":-32000,\"message\":\"MCP child protocol version changed; reconnect to initialize again\"}"
+const EXIT_CHECK: u64 = 1_000_000_000
+
+pub bundle World = { System, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+
+struct Options { command: Vec<str>, idle: u64, patience: u64 }
+
+enum Stage { Opening, Ready, Listing(str), Sent(u64) }
+struct Call { id: str, method: str, params: Option<str>, stage: Stage }
+
+struct Proxy {
+    options: Options
+    place: Place
+    known: Vec<Known>
+    first: Option<str>
+    requested: str
+    opening: Option<str>
+    advertised: Option<str>
+    reconnect: bool
+    notified: bool
+    initialized: bool
+    child: Vec<Child>
+    calls: Vec<Call>
+    callbacks: u64
+    closed: bool
+}
+
+fn error_of(code: str, message: str) -> str { "{\"code\":$code,\"message\":${quoted(message)}}" }
+
+fn read_options(args: Vec<str>) -> Option<Options> {
+    let o = Options { command: [], idle: 600_000_000_000, patience: 300_000_000_000 }
+    let seen: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() && args[i] != "--" {
+        if i + 1 >= args.len() || seen.contains(args[i]) { return .None }
+        let ms = (std.num.parse_f64(args[i + 1]) ?? 0.0) * 60_000.0
+        if !(ms >= 1.0 && ms <= 2_147_483_647.0) { return .None }
+        let ns = (ms * 1_000_000.0).to_u64()
+        match args[i] { "--idle-min" => { o.idle = ns }, "--request-timeout-min" => { o.patience = ns }, _ => return .None }
+        seen.push(args[i].clone())
+        i = i + 2
+    }
+    for k in i + 1..std.num.max(args.len(), i + 1) { o.command.push(args[k].clone()) }
+    if o.command.is_empty() || o.command[0].is_empty() { .None } else { .Some(o) }
+}
+
+fn Proxy.new(options: Options, home: str) -> Proxy needs { World } {
+    let place = place_of(home, options.command)
+    let known: Vec<Known> = if place.load() is .Some(k) { [k] } else { [] }
+    Proxy { options: options.clone(), place, known, first: .None, requested: "", opening: .None, advertised: .None, reconnect: false, notified: false, initialized: false, child: [], calls: [], callbacks: 0, closed: false }
+}
+
+fn Proxy.send(mut p: Proxy, message: str) needs { World } {
+    if p.closed { return }
+    let sent = try { std.sys.Stdio.write_out(bytes_of("$message\n"))? }
+    if sent is .Err(_) { p.closed = true }
+}
+fn Proxy.refuse(mut p: Proxy, id: str, error: str) needs { World } { p.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":$error}") }
+fn Proxy.answer(mut p: Proxy, id: str, answer: Answer) needs { World } {
+    match answer {
+        .Error(e) => p.refuse(id, e)
+        .Result(.Some(r)) => p.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$r}")
+        .Result(.None) => p.send("{\"jsonrpc\":\"2.0\",\"id\":$id}")
+    }
+}
+
+enum Answer { Result(Option<str>), Error(str) }
+
+fn Proxy.save(p: Proxy) needs { World } { for k in p.known { p.place.save(k) } }
+
+/// The idle deadline restarts with every exchange, and does not run while someone is waiting.
+fn Proxy.rest(mut p: Proxy) needs { World } {
+    let until = std.sys.Clock.now() + p.options.idle
+    for c in mut p.child { c.idle_at = if c.pending.is_empty() && c.callbacks.is_empty() { .Some(until) } else { .None } }
+}
+
+fn Proxy.ask(mut p: Proxy, method: str, params: Option<str>, move what: Waiting) needs { World } {
+    let until = std.sys.Clock.now() + p.options.patience
+    if !p.child.is_empty() { p.child[0].ask(method, params, what, until) }
+}
+fn Proxy.tell(mut p: Proxy, message: str) needs { World } { for c in mut p.child { c.tell(message) } }
+fn Proxy.child_active(p: Proxy) -> bool { !p.child.is_empty() && p.child[0].active }
+fn Proxy.child_accepted(p: Proxy) -> bool { !p.child.is_empty() && p.child[0].accepted }
+fn Proxy.released(mut p: Proxy) -> Option<Child> { try { .Some(p.child.pop()?) } catch { _ => .None } }
+fn Proxy.taken(mut p: Proxy, id: u64) -> Option<Waiting> {
+    for c in mut p.child { return c.take(id) }
+    .None
+}
+fn Proxy.child_line(mut p: Proxy) -> Option<str> {
+    for c in mut p.child { return next_line(mut c.heard) }
+    .None
+}
+
+/// Stops the server and answers whoever was waiting for it. Nothing is replayed: the call may already have had its effect.
+fn Proxy.drop_child(mut p: Proxy, why: str) needs { World } {
+    let .Some(c) = p.released() else { return }
+    c.kill()
+    if !c.accepted { p.ready(.Error(why.clone())) }
+    let waiting = move p.calls
+    p.calls = []
+    for call in move waiting {
+        match call.stage {
+            .Opening | .Ready => p.calls.push(call)
+            _ => p.refuse(call.id, why)
+        }
+    }
+}
+
+fn Proxy.connect(mut p: Proxy) needs { World } {
+    if !p.child.is_empty() { return }
+    let started: Option<Child> = try { .Some(Child.start(p.options.command)?) } catch { e => {
+        warn("MCP child failed (${e.name()})")
+        .None
+    } }
+    if move started is .Some(c) {
+        p.child = [c]
+        p.ask("initialize", p.first.clone(), .Opening)
+        return
+    }
+    let lost = Answer.Error(INTERRUPTED.clone())
+    p.ready(lost)
+}
+
+/// The server answered `initialize`, or never will.
+fn Proxy.ready(mut p: Proxy, answer: Answer) needs { World } {
+    let outcome: Answer = match answer {
+        .Error(e) => .Error(e.clone())
+        .Result(r) => {
+            let result = (r ?? "null").clone()
+            if initialized_as(result) is .Some(version) {
+                if p.advertised is .Some(before) && before != version {
+                    p.reconnect = true
+                    let known = Known { requested: p.requested.clone(), version, initialize: result.clone(), lists: [] }
+                    p.place.save(known)
+                    p.known = [known]
+                    .Error(VERSION_CHANGED.clone())
+                } else { .Result(.Some(result)) }
+            } else { .Error(error_of("-32000", "Invalid initialize result from MCP child")) }
+        }
+    }
+    if outcome is .Result(_) {
+        for c in mut p.child { c.accepted = true }
+        if p.initialized { p.activate() }
+        p.renew(outcome)
+    } else if p.released() is .Some(c) { c.kill() }
+    if p.opening.take() is .Some(id) { p.opened(id, outcome) }
+    let waiting = move p.calls
+    p.calls = []
+    for call in move waiting {
+        if call.stage is .Ready {
+            if outcome is .Error(e) { p.refuse(call.id, e) } else { p.pass(call) }
+        } else { p.calls.push(call) }
+    }
+}
+
+fn Proxy.activate(mut p: Proxy) needs { World } {
+    if p.child_active() || !p.child_accepted() { return }
+    for c in mut p.child { c.active = true }
+    p.tell("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+}
+
+/// The server that started is another version, so the cached lists belong to the old one. The client is told and asks for the new ones.
+fn Proxy.renew(mut p: Proxy, outcome: Answer) needs { World } {
+    let result = if outcome is .Result(.Some(r)) { r.clone() } else { return }
+    if p.advertised is .None || p.known.is_empty() || member(p.known[0].initialize, "serverInfo") == member(result, "serverInfo") { return }
+    let old = p.known[0].clone()
+    p.known = [Known { requested: old.requested.clone(), version: old.version.clone(), initialize: result, lists: [] }]
+    p.save()
+    for i in 0..old.lists.len() { p.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/${kind_of(old.lists[i].method)}/list_changed\"}") }
+    p.ask_lists()
+}
+
+/// Asks the server for the lists missing from the cache.
+fn Proxy.ask_lists(mut p: Proxy) needs { World } {
+    for method in ["tools/list", "resources/list", "prompts/list"] {
+        let missing = !p.known.is_empty() && p.known[0].offers(method) && p.known[0].list(method) is .None
+        if missing { p.ask(method, .None, .Listing(method.clone())) }
+    }
+}
+
+fn Proxy.finish_opening(mut p: Proxy) needs { World } {
+    if p.initialized || p.advertised is .None || !p.notified { return }
+    p.initialized = true
+    if !p.child_accepted() { return }
+    p.activate()
+    p.ask_lists()
+}
+
+/// Settles the client's `initialize` and releases what arrived while it waited.
+fn Proxy.opened(mut p: Proxy, id: str, outcome: Answer) needs { World } {
+    match outcome {
+        .Error(e) => {
+            p.first = .None
+            p.notified = false
+            p.refuse(id, e)
+        }
+        .Result(r) => {
+            let result = (r ?? "null").clone()
+            let version = initialized_as(result) ?? ""
+            if p.known.is_empty() || p.known[0].requested != p.requested {
+                let known = Known { requested: p.requested.clone(), version: version.clone(), initialize: result.clone(), lists: [] }
+                p.place.save(known)
+                p.known = [known]
+            }
+            p.advertised = .Some(version)
+            p.answer(id, .Result(.Some(result)))
+            p.finish_opening()
+        }
+    }
+    let waiting = move p.calls
+    p.calls = []
+    for call in move waiting { if call.stage is .Opening { p.route(call) } else { p.calls.push(call) } }
+}
+
+fn Proxy.open(mut p: Proxy, id: str, params: Option<str>) needs { World } {
+    let version = text_member(params ?? "null", "protocolVersion")
+    if p.first is .Some(_) || version is .None {
+        p.refuse(id, error_of("-32602", "Expected one initialize request with a protocolVersion"))
+        return
+    }
+    p.first = params.clone()
+    p.requested = version ?? ""
+    let saved: Option<str> = if !p.known.is_empty() && p.known[0].requested == p.requested { .Some(p.known[0].initialize.clone()) } else { .None }
+    if saved is .Some(_) { p.opened(id, .Result(saved)) } else {
+        p.opening = .Some(id.clone())
+        p.connect()
+    }
+}
+
+fn plain_list(call: Call) -> bool {
+    kind_of(call.method) != "" && (call.params is .None || is_object(call.params) && std.text.trim((call.params ?? "")[1..]) == "}")
+}
+
+/// A call in an open session: answered here, held until the server is up, or passed on.
+fn Proxy.route(mut p: Proxy, move call: Call) needs { World } {
+    if !p.initialized {
+        if call.method == "ping" { p.send("{\"jsonrpc\":\"2.0\",\"id\":${call.id},\"result\":{}}") } else { p.refuse(call.id, error_of("-32000", "MCP session is not initialized")) }
+        return
+    }
+    if plain_list(call) {
+        if !p.known.is_empty() && p.known[0].list(call.method) is .Some(result) {
+            p.answer(call.id, .Result(.Some(result)))
+            return
+        }
+    }
+    if p.child_accepted() { p.pass(call) } else {
+        call.stage = .Ready
+        p.calls.push(call)
+        p.connect()
+    }
+}
+
+fn Proxy.pass(mut p: Proxy, move call: Call) needs { World } {
+    if plain_list(call) && p.listing_now(call.method) {
+        call.stage = .Listing(call.method.clone())
+        p.calls.push(call)
+        return
+    }
+    if p.child.is_empty() {
+        p.refuse(call.id, INTERRUPTED)
+        return
+    }
+    p.ask(call.method, call.params.clone(), .Asked(call.id.clone()))
+    call.stage = .Sent(p.child[0].next)
+    p.calls.push(call)
+}
+
+fn Proxy.listing_now(p: Proxy, method: str) -> bool {
+    for c in p.child { for i in 0..c.pending.len() { if c.pending[i].what is .Listing(m) && m == method { return true } } }
+    false
+}
+
+fn Proxy.request(mut p: Proxy, id: str, method: str, params: Option<str>) needs { World } {
+    for i in 0..p.calls.len() {
+        if p.calls[i].id == id {
+            p.refuse(id, error_of("-32600", "Duplicate in-flight client request id"))
+            return
+        }
+    }
+    if p.opening is .Some(o) && o == id {
+        p.refuse(id, error_of("-32600", "Duplicate in-flight client request id"))
+        return
+    }
+    if p.reconnect {
+        p.refuse(id, VERSION_CHANGED)
+        return
+    }
+    if method == "initialize" {
+        p.open(id, params)
+        return
+    }
+    let call = Call { id: id.clone(), method: method.clone(), params: params.clone(), stage: .Opening }
+    if !p.initialized && p.notified && p.opening is .Some(_) { p.calls.push(call) } else { p.route(call) }
+}
+
+fn Proxy.notice(mut p: Proxy, message: str, method: str) needs { World } {
+    if method == "notifications/initialized" {
+        if p.first is .None { return }
+        p.notified = true
+        p.finish_opening()
+        return
+    }
+    if method != "notifications/cancelled" {
+        if p.child_active() { p.tell(message) }
+        return
+    }
+    let params = member(message, "params") ?? "{}"
+    let id = member(params, "requestId") ?? ""
+    for i in 0..p.calls.len() {
+        if p.calls[i].id != id { continue }
+        let sent: u64 = if p.calls[i].stage is .Sent(n) { n } else { 0 }
+        let _ = try p.calls.remove(i)
+        if sent > 0 {
+            for c in mut p.child { let _ = c.take(sent) }
+            p.tell(with_member(message, "params", with_member(params, "requestId", "$sent")))
+            p.rest()
+        }
+        return
+    }
+}
+
+/// The client answered a request made by the server.
+fn Proxy.reply_to_child(mut p: Proxy, message: str, id: str) needs { World } {
+    let original: Option<str> = .None
+    for c in mut p.child {
+        for i in 0..c.callbacks.len() {
+            if c.callbacks[i].mapped == id {
+                original = .Some(c.callbacks[i].id.clone())
+                let _ = try c.callbacks.remove(i)
+                break
+            }
+        }
+    }
+    if original is .Some(o) {
+        p.tell(with_member(message, "id", o))
+        p.rest()
+    }
+}
+
+fn Proxy.from_client(mut p: Proxy, line: str) needs { World } {
+    let .Some(message) = checked(line) else { return }
+    let id = member(message, "id")
+    let method = text_member(message, "method") ?? ""
+    if method != "" {
+        if id is .Some(i) { p.request(i, method, member(message, "params")) } else { p.notice(message, method) }
+    } else if id is .Some(i) { p.reply_to_child(message, i) }
+}
+
+fn Proxy.settle(mut p: Proxy, what: Waiting, answer: Answer) needs { World } {
+    match what {
+        .Opening => p.ready(answer)
+        .Listing(method) => {
+            p.remember(method, answer)
+            let waiting = move p.calls
+            p.calls = []
+            for call in move waiting { if call.stage is .Listing(m) && m == method { p.answer(call.id, answer) } else { p.calls.push(call) } }
+        }
+        .Asked(id) => {
+            for i in 0..p.calls.len() {
+                if p.calls[i].id != id { continue }
+                if plain_list(p.calls[i]) { p.remember(p.calls[i].method.clone(), answer) }
+                let _ = try p.calls.remove(i)
+                p.answer(id, answer)
+                break
+            }
+        }
+    }
+    p.rest()
+}
+
+fn Proxy.remember(mut p: Proxy, method: str, answer: Answer) needs { World } {
+    if answer is .Result(.Some(result)) && complete_list(method, result) {
+        for k in mut p.known { k.keep(method, result) }
+        p.save()
+    }
+}
+
+fn Proxy.from_child(mut p: Proxy, line: str) needs { World } {
+    let .Some(message) = checked(line) else { return }
+    let method = text_member(message, "method") ?? ""
+    let id = member(message, "id")
+    if method == "" {
+        let number = std.num.parse_u64(id ?? "") ?? 0
+        let what = p.taken(number)
+        if what is .Some(w) {
+            let error = member(message, "error") ?? "null"
+            p.settle(w, if error == "null" { .Result(member(message, "result")) } else { .Error(error) })
+        }
+        return
+    }
+    if id is .Some(original) {
+        p.callbacks = p.callbacks + 1
+        let mapped = quoted("mcp-lazy/${p.callbacks}")
+        for c in mut p.child { c.callbacks.push(Callback { id: original.clone(), mapped: mapped.clone() }) }
+        p.send(with_member(message, "id", mapped))
+    } else if method == "notifications/cancelled" {
+        let params = member(message, "params") ?? "{}"
+        let asked = member(params, "requestId") ?? ""
+        let mapped: Option<str> = .None
+        for c in mut p.child {
+            for i in 0..c.callbacks.len() {
+                if c.callbacks[i].id == asked {
+                    mapped = .Some(c.callbacks[i].mapped.clone())
+                    let _ = try c.callbacks.remove(i)
+                    break
+                }
+            }
+        }
+        let .Some(m) = mapped else { return }
+        p.send(with_member(message, "params", with_member(params, "requestId", m)))
+    } else {
+        for list in ["tools/list", "resources/list", "prompts/list"] {
+            if method == "notifications/${kind_of(list)}/list_changed" {
+                let changed = false
+                for k in mut p.known { changed = k.forget(list) }
+                if changed { p.save() }
+            }
+        }
+        p.send(message)
+    }
+    p.rest()
+}
+
+fn checked(line: str) -> Option<str> needs { std.sys.Stdio } {
+    let message = std.text.trim(line)
+    if message.is_empty() { return .None }
+    if !well_formed(message) {
+        warn("ignoring malformed JSON on stdio")
+        return .None
+    }
+    if (text_member(message, "jsonrpc") ?? "") == "2.0" { .Some(message) } else { .None }
+}
+
+/// Takes the next whole line out of `heard`.
+fn next_line(mut heard: std.bytes.Bytes) -> Option<str> {
+    let .Some(at) = std.bytes.find_byte_opt(heard.view_of(), '\n') else { return .None }
+    let line = text_of(heard.view_of()[0..at])
+    heard.consume(at + 1)
+    .Some(line)
+}
+
+fn Proxy.expire(mut p: Proxy) needs { World } {
+    let now = std.sys.Clock.now()
+    while true {
+        let late: Option<u64> = .None
+        for c in p.child { for i in 0..c.pending.len() { if c.pending[i].until <= now { late = .Some(c.pending[i].id) } } }
+        let .Some(id) = late else { break }
+        let what = p.taken(id)
+        let .Some(w) = what else { break }
+        let opening = w is .Opening
+        p.settle(w, .Error(error_of("-32000", TIMED_OUT)))
+        if !opening { p.tell("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id,\"reason\":${quoted(TIMED_OUT)}}}") }
+    }
+    if p.child.is_empty() { return }
+    let over = (p.child[0].idle_at ?? now + 1) <= now
+    let dead = p.child[0].broken || !p.child[0].pending.is_empty() && p.child[0].gone()
+    if over || dead { p.drop_child(INTERRUPTED) }
+}
+
+/// How long the loop may sleep, in milliseconds; -1 means until someone speaks.
+fn Proxy.nap(p: Proxy) -> i32 needs { std.sys.Clock } {
+    if p.child.is_empty() { return -1 }
+    let c = p.child[0]
+    let until: Option<u64> = c.idle_at
+    let now = std.sys.Clock.now()
+    for i in 0..c.pending.len() { until = .Some(std.num.min(std.num.min(until ?? c.pending[i].until, c.pending[i].until), now + EXIT_CHECK)) }
+    let .Some(at) = until else { return -1 }
+    if at <= now { 0 } else { std.num.min((at - now) / 1_000_000 + 1, 2_000_000_000).to_i32() }
+}

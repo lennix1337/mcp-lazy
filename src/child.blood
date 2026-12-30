@@ -1,0 +1,61 @@
+/// The real server. How it is started, fed and stopped lives in `system.blood`, one per platform.
+namespace lazy
+
+pub enum Waiting { Opening, Listing(str), Asked(str) }
+pub struct Pending { id: u64, what: Waiting, until: u64 }
+pub struct Callback { id: str, mapped: str }
+
+pub struct Child {
+    wire: Wire
+    heard: std.bytes.Bytes
+    unsent: std.bytes.Bytes
+    next: u64
+    pending: Vec<Pending>
+    callbacks: Vec<Callback>
+    accepted: bool
+    active: bool
+    broken: bool
+    idle_at: Option<u64>
+}
+
+pub fn Child.start(command: Vec<str>) -> Child needs { System, std.sys.Clock } fails { std.os.Errno } {
+    Child { wire: Wire.open(command, std.sys.Clock.now())?, heard: std.bytes.Bytes.new(), unsent: std.bytes.Bytes.new(), next: 0, pending: [], callbacks: [], accepted: false, active: false, broken: false, idle_at: .None }
+}
+
+pub fn Child.kill(c: Child) needs { System } { c.wire.kill() }
+
+/// A descendant can hold the output open after the server ends, so a closed output is not enough.
+pub fn Child.gone(c: Child) -> bool needs { System } { c.wire.gone() }
+
+/// Delivers what fits in the pipe; the rest waits for the next turn of the loop.
+pub fn Child.flush(mut c: Child) needs { System } {
+    while c.unsent.len() > 0 && !c.broken {
+        match c.wire.send(c.unsent.view_of()) {
+            .Some(0) => return
+            .Some(n) => c.unsent.consume(n)
+            .None => c.broken = true
+        }
+    }
+}
+
+pub fn Child.tell(mut c: Child, message: str) needs { System } {
+    c.unsent.push_str(message)
+    c.unsent.push_byte('\n')
+    c.flush()
+}
+
+pub fn Child.ask(mut c: Child, method: str, params: Option<str>, move what: Waiting, until: u64) needs { System } {
+    c.next = c.next + 1
+    let id = c.next
+    c.pending.push(Pending { id, what, until })
+    c.idle_at = .None
+    let rest = if params is .Some(p) { ",\"params\":$p" } else { "" }
+    c.tell("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${quoted(method)}$rest}")
+}
+
+pub fn Child.take(mut c: Child, id: u64) -> Option<Waiting> {
+    for i in 0..c.pending.len() {
+        if c.pending[i].id == id { return try { .Some((c.pending.remove(i)?).what) } catch { _ => .None } }
+    }
+    .None
+}

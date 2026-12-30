@@ -1,0 +1,90 @@
+/// What the server has already told about itself: enough to open a session without starting it.
+namespace lazy
+
+pub struct Listed { method: str, result: str }
+pub struct Known { requested: str, version: str, initialize: str, lists: Vec<Listed> }
+pub struct Place { parent: str, dir: str, file: str }
+
+pub fn kind_of(method: str) -> str {
+    match method { "tools/list" => "tools", "resources/list" => "resources", "prompts/list" => "prompts", _ => "" }
+}
+
+pub fn initialized_as(result: str) -> Option<str> {
+    if is_object(member(result, "serverInfo")) && is_object(member(result, "capabilities")) { text_member(result, "protocolVersion") } else { .None }
+}
+
+pub fn complete_list(method: str, result: str) -> bool {
+    (member(result, kind_of(method)) ?? "").starts_with("[") && member(result, "nextCursor") is .None
+}
+
+pub fn Known.offers(k: Known, method: str) -> bool {
+    let offered = member(member(k.initialize, "capabilities") ?? "{}", kind_of(method)) ?? "null"
+    match offered { "null" | "false" | "0" | "\"\"" => false, _ => true }
+}
+pub fn Known.list(k: Known, method: str) -> Option<str> {
+    for i in 0..k.lists.len() { if k.lists[i].method == method { return .Some(k.lists[i].result.clone()) } }
+    .None
+}
+pub fn Known.forget(mut k: Known, method: str) -> bool {
+    for i in 0..k.lists.len() {
+        if k.lists[i].method == method {
+            let _ = try k.lists.remove(i)
+            return true
+        }
+    }
+    false
+}
+pub fn Known.keep(mut k: Known, method: str, result: str) {
+    let _ = k.forget(method)
+    k.lists.push(Listed { method: method.clone(), result: result.clone() })
+}
+
+pub fn place_of(home: str, command: Vec<str>) -> Place {
+    let words: Vec<str> = []
+    for i in 0..command.len() { words.push(quoted(command[i])) }
+    let sum = std.crypto.sha256(bytes_of("[${std.text.join(words, ",")}]"))
+    let name = std.bytes.Bytes.new()
+    for b in sum { name.push_hex(b.to_u64(), 2, .Lower) }
+    let parent = "$home/.cache"
+    let dir = "$parent/mcp-lazy"
+    let file = "$dir/${text_of(name.view_of())}.json"
+    Place { parent, dir, file }
+}
+
+pub fn Place.load(p: Place) -> Option<Known> needs { std.sys.Fs, std.sys.Stdio } {
+    let saved = std.sys.Fs.read_text(p.file) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        _ => {
+            warn("cannot read discovery cache")
+            return .None
+        }
+    }
+    if well_formed(saved) {
+        let initialize = member(saved, "initialize") ?? "null"
+        let lists = member(saved, "lists")
+        if text_member(saved, "requestedVersion") is .Some(requested) && initialized_as(initialize) is .Some(version) && is_object(lists) {
+            let known = Known { requested, version, initialize, lists: [] }
+            for method in ["tools/list", "resources/list", "prompts/list"] {
+                if member(lists ?? "{}", method) is .Some(result) { if (member(result, kind_of(method)) ?? "").starts_with("[") { known.keep(method, result) } }
+            }
+            return .Some(known)
+        }
+    }
+    warn("ignoring an invalid discovery cache")
+    .None
+}
+
+pub fn Place.save(p: Place, k: Known) needs { std.sys.Fs, std.sys.Stdio } {
+    let lists: Vec<str> = []
+    for i in 0..k.lists.len() { lists.push("${quoted(k.lists[i].method)}:${k.lists[i].result}") }
+    let text = "{\"requestedVersion\":${quoted(k.requested)},\"initialize\":${k.initialize},\"lists\":{${std.text.join(lists, ",")}}}"
+    try {
+        for dir in [p.parent.clone(), p.dir.clone()] { if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0x1c0)? } }
+        let f = std.sys.AtomicFile.create(p.file, 0x180)?
+        let done = try { f.write_all(bytes_of(text))? }
+        if done is .Ok(_) { f.commit()? } else {
+            f.abort()
+            warn("cannot write discovery cache")
+        }
+    } catch { _ => warn("cannot write discovery cache") }
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "mcp_lazy"
+    version: "0.1.0"
+    entry: "lazy.main"
+    ffi: Ffi {}
+}

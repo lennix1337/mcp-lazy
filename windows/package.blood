@@ -1,0 +1,6 @@
+Package {
+    name: "mcp_lazy"
+    version: "0.1.0"
+    entry: "lazy.main"
+    ffi: Ffi { symbols: ["CreatePipe", "SetNamedPipeHandleState", "SetHandleInformation", "GetStdHandle", "CloseHandle", "ReadFile", "WriteFile", "CreateJobObjectW", "SetInformationJobObject", "AssignProcessToJobObject", "TerminateJobObject", "TerminateProcess", "CreateProcessW", "ResumeThread", "WaitForSingleObject"] }
+}

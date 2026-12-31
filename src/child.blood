@@ -21,10 +21,11 @@ pub struct Child {
     active: bool
     broken: bool
     idle_at: Option<u64>
+    exited_at: Option<u64>
 }
 
 pub fn Child.start(command: Vec<str>, serial: u64) -> Child needs { System } fails { std.os.Errno } {
-    Child { wire: Wire.open(command, serial)?, heard: std.bytes.Bytes.new(), unsent: std.bytes.Bytes.new(), next: 0, pending: [], callbacks: [], greeted: false, spent: false, accepted: false, active: false, broken: false, idle_at: .None }
+    Child { wire: Wire.open(command, serial)?, heard: std.bytes.Bytes.new(), unsent: std.bytes.Bytes.new(), next: 0, pending: [], callbacks: [], greeted: false, spent: false, accepted: false, active: false, broken: false, idle_at: .None, exited_at: .None }
 }
 
 pub fn Child.kill(c: Child) needs { System } { c.wire.kill() }

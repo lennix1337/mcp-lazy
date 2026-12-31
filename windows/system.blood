@@ -149,8 +149,11 @@ fn Proxy.hear(mut p: Proxy, mut heard: std.bytes.Bytes, h: Heard) needs { World 
         return
     }
     if p.child.is_empty() || p.child[0].wire.serial != h.from { return }
-    for c in mut p.child { c.heard.push_bytes(h.bytes.view_of()) }
-    while p.child_line() is .Some(line) { p.from_child(line) }
+    if !h.bytes.is_empty() {
+        for c in mut p.child { c.heard.push_bytes(h.bytes.view_of()) }
+        p.rest()
+    }
+    while !p.closed && p.child_line() is .Some(line) { p.from_child(line) }
     if h.ended && !p.child.is_empty() && p.child[0].wire.serial == h.from { p.drop_child(INTERRUPTED) }
 }
 
@@ -168,12 +171,9 @@ fn serve(mut p: Proxy, inbox: view std.sync.Channel<Heard>, readers: view std.sy
         // A full pipe does not say when it has room again.
         if !p.child.is_empty() && p.child[0].unsent.len() > 0 { ms = if ms < 0 { 5 } else { std.num.min(ms, 5) } }
         let next = inbox.recv_timeout(if ms < 0 { 3_600_000_000_000 } else { ms.to_u64() * 1_000_000 })
-        match next {
-            .Ok(h) => {
-                p.hear(mut heard, h)
-                while !p.closed { if inbox.try_recv() is .Ok(more) { p.hear(mut heard, more) } else { break } }
-            }
-            .Err(_) => ()
+        if next is .Ok(h) { p.hear(mut heard, h) }
+        while !p.closed {
+            if inbox.try_recv() is .Ok(more) { p.hear(mut heard, more) } else { break }
         }
         p.expire()
     }

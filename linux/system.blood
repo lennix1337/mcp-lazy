@@ -38,13 +38,19 @@ pub fn Wire.open(command: Vec<str>, _serial: u64) -> Wire needs { System } fails
     let down = std.sys.PipePair { read: -1, write: -1 }
     let up = std.sys.PipePair { read: -1, write: -1 }
     let _ = std.sys.ProcSys.pipe2(mut down, std.os.O_CLOEXEC)?
-    let _ = std.sys.ProcSys.pipe2(mut up, std.os.O_CLOEXEC)?
+    let second = try { std.sys.ProcSys.pipe2(mut up, std.os.O_CLOEXEC)? }
+    if second is .Err(e) {
+        std.sys.close_raw(down.read)
+        std.sys.close_raw(down.write)
+        fail e
+    }
     let born = try { spawn_with(command[0], command, down.read, up.write)? }
     std.sys.close_raw(down.read)
     std.sys.close_raw(up.write)
     match born {
         .Ok(pid) => {
             let _ = std.os.Libc.fcntl(down.write, std.os.F_SETFL, std.os.O_NONBLOCK) ?? 0
+            let _ = std.os.Libc.fcntl(up.read, std.os.F_SETFL, std.os.O_NONBLOCK) ?? 0
             Wire { pid, input: down.write, output: up.read }
         }
         .Err(e) => {
@@ -81,16 +87,34 @@ pub fn Wire.send(w: Wire, data: [u8]) -> Option<u64> needs { System } {
     .None
 }
 
-/// Reads what is there; false once the other side has closed.
-fn listen(fd: i32, mut into: std.bytes.Bytes) -> bool needs { std.os.Libc } {
-    let room: [u8; 65_536] = [0; 65_536]
-    let n = std.sys.read_raw(fd, mut room) catch { e => return e.code == std.os.EINTR || e.code == std.os.EAGAIN }
-    into.push_bytes(room[0..n])
-    n > 0
+/// Reads one chunk; returns `(bytes_read, still_open)`.
+fn listen_once(fd: i32, mut into: std.bytes.Bytes, mut room: [u8]) -> (u64, bool) needs { std.os.Libc } {
+    let n = std.sys.read_raw(fd, mut room) catch { e => return (0, e.code == std.os.EINTR || e.code == std.os.EAGAIN) }
+    if n > 0 { into.push_bytes(room[0..n]) }
+    (n, n > 0)
+}
+
+/// Drains buffered child output non-blockingly so multi-chunk messages are not cut off by exit or idle checks.
+fn drain_child(mut p: Proxy, mut room: [u8]) needs { World } {
+    let open = true
+    let got: u64 = 0
+    let reads: u64 = 0
+    while reads < 16 && !p.child.is_empty() {
+        let step: (u64, bool) = (0, true)
+        for c in mut p.child { step = listen_once(c.wire.output, mut c.heard, mut room) }
+        got = got + step.0
+        open = step.1
+        if step.0 == 0 { break }
+        reads = reads + 1
+    }
+    if got > 0 { p.rest() }
+    while !p.closed && p.child_line() is .Some(line) { p.from_child(line) }
+    if !open { p.drop_child(INTERRUPTED) }
 }
 
 fn serve(mut p: Proxy, signals: std.sys.SignalWatcher) needs { World, std.sys.Signals } {
     let heard = std.bytes.Bytes.new()
+    let room: [u8; 65_536] = [0; 65_536]
     let bell = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
     while !p.closed {
         let ends = std.os.poll_batch(0, std.os.POLLIN)
@@ -102,20 +126,21 @@ fn serve(mut p: Proxy, signals: std.sys.SignalWatcher) needs { World, std.sys.Si
             if c.unsent.len() > 0 { ends.items[3] = std.os.PollFd { fd: c.wire.input, events: std.os.POLLOUT, revents: 0 } }
         }
         let count = std.os.Libc.poll(mut ends, std.ffi.CNfds.from_u64(4), p.nap()) catch { _ => 0 }
+        let read_child = false
         if count > 0 {
             if ends.items[1].revents != 0 { return }
             if ends.items[3].revents != 0 { for c in mut p.child { c.flush() } }
             if ends.items[2].revents != 0 {
-                let open = true
-                for c in mut p.child { open = listen(c.wire.output, mut c.heard) }
-                while p.child_line() is .Some(line) { p.from_child(line) }
-                if !open { p.drop_child(INTERRUPTED) }
+                read_child = true
+                drain_child(mut p, mut room)
             }
-            if ends.items[0].revents != 0 {
-                if !listen(0, mut heard) { return }
-                while next_line(mut heard) is .Some(line) { p.from_client(line) }
+            if !p.closed && ends.items[0].revents != 0 {
+                let step = listen_once(0, mut heard, mut room)
+                if !step.1 { return }
+                while !p.closed && next_line(mut heard) is .Some(line) { p.from_client(line) }
             }
         }
+        if !p.closed && !p.child.is_empty() && !read_child && p.nap() == 0 { drain_child(mut p, mut room) }
         p.expire()
     }
 }
@@ -134,7 +159,7 @@ pub fn main() -> u8 {
         std.sys.Process.ignore_sigpipe()
         let p = Proxy.new(options, std.sys.Env.var("HOME") ?? "")
         try {
-            let signals = std.sys.Signals.open([.Term, .Int])?
+            let signals = std.sys.Signals.open([.Term, .Int, .Hup])?
             defer std.sys.Signals.close(move signals) ?? ()
             serve(mut p, signals)
         } catch { _ => {

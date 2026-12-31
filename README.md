@@ -83,6 +83,7 @@ Each task takes about one more model turn, 1 to 2 seconds.
 ## What to expect
 
 - **The first session with a new command starts the server**, because there is nothing to answer from yet. Later sessions open from the cache.
+- **Protocol 2026-07-28 works too.** `server/discover` and requests without `initialize` reach the server, and discovery and lists are cached like the older ones, whatever their `ttlMs`. `subscriptions/listen` is acknowledged, with no notifications promised.
 - **The first call of a session waits for the server to start.** Calls that arrive meanwhile share that one server.
 - **An idle stop discards the server's session state**, such as an open project or a subscription. Raise `--idle-min` for servers that hold state.
 - **Nothing is replayed.** If the server dies during a call, that call gets an error, since it may already have had its effect. The next call starts the server again.

@@ -20,7 +20,16 @@ createInterface({ input: process.stdin }).on('line', line => {
     callback = undefined;
     return;
   }
-  if (method === 'initialize') {
+  const modern = process.env.MCP_LAZY_FIXTURE_MODERN && params?._meta?.['io.modelcontextprotocol/protocolVersion'];
+  if (modern && method === 'server/discover') {
+    answer({ resultType: 'complete', supportedVersions: [modern], capabilities: { tools: {} } });
+  } else if (modern && method === 'tools/list') {
+    answer({ resultType: 'complete', tools: [{ name: 'echo' }] });
+  } else if (modern && method === 'tools/call') {
+    answer({ resultType: 'complete', value: params.arguments.text });
+  } else if (method === 'server/discover') {
+    send({ id, error: { code: -32601, message: 'Unknown method' } });
+  } else if (method === 'initialize') {
     const initializeDelayMs = Number(process.env.MCP_LAZY_FIXTURE_INITIALIZE_DELAY_MS ?? 0);
     const answerInitialize = () => {
       initializeAnswered = true;

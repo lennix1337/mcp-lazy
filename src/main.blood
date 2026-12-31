@@ -36,6 +36,7 @@ struct Proxy {
     notified: bool
     initialized: bool
     child: Vec<Child>
+    next_child: u64
     calls: Vec<Call>
     callbacks: u64
     closed: bool
@@ -69,7 +70,7 @@ fn Proxy.new(options: Options, home: str) -> Proxy needs { World } {
     let place = place_of(home, options.command)
     let known: Vec<Known> = if place.load() is .Some(k) { [k] } else { [] }
     let alone = place.load_alone()
-    Proxy { options: options.clone(), place, known, alone, probe: "", refusal: "", deferred: false, first: .None, requested: "", opening: .None, advertised: .None, reconnect: false, notified: false, initialized: false, child: [], calls: [], callbacks: 0, closed: false }
+    Proxy { options: options.clone(), place, known, alone, probe: "", refusal: "", deferred: false, first: .None, requested: "", opening: .None, advertised: .None, reconnect: false, notified: false, initialized: false, child: [], next_child: 0, calls: [], callbacks: 0, closed: false }
 }
 
 fn Proxy.send(mut p: Proxy, message: str) needs { World } {
@@ -171,7 +172,8 @@ fn Proxy.drop_child(mut p: Proxy, why: str) needs { World } {
 /// The server process, with no handshake yet. False when it cannot be started.
 fn Proxy.start(mut p: Proxy) -> bool needs { World } {
     if !p.child.is_empty() { return true }
-    let started: Option<Child> = try { .Some(Child.start(p.options.command)?) } catch { e => {
+    p.next_child = p.next_child + 1
+    let started: Option<Child> = try { .Some(Child.start(p.options.command, p.next_child)?) } catch { e => {
         warn("MCP child failed (${e.name()})")
         .None
     } }

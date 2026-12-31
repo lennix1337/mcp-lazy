@@ -23,8 +23,8 @@ pub struct Child {
     idle_at: Option<u64>
 }
 
-pub fn Child.start(command: Vec<str>) -> Child needs { System, std.sys.Clock } fails { std.os.Errno } {
-    Child { wire: Wire.open(command, std.sys.Clock.now())?, heard: std.bytes.Bytes.new(), unsent: std.bytes.Bytes.new(), next: 0, pending: [], callbacks: [], greeted: false, spent: false, accepted: false, active: false, broken: false, idle_at: .None }
+pub fn Child.start(command: Vec<str>, serial: u64) -> Child needs { System } fails { std.os.Errno } {
+    Child { wire: Wire.open(command, serial)?, heard: std.bytes.Bytes.new(), unsent: std.bytes.Bytes.new(), next: 0, pending: [], callbacks: [], greeted: false, spent: false, accepted: false, active: false, broken: false, idle_at: .None }
 }
 
 pub fn Child.kill(c: Child) needs { System } { c.wire.kill() }

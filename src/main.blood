@@ -659,11 +659,13 @@ fn checked(line: str) -> Option<str> needs { std.sys.Stdio } {
     if (text_member(message, "jsonrpc") ?? "") == "2.0" { .Some(message) } else { .None }
 }
 
-/// Takes the next whole line out of `heard`.
-fn next_line(mut heard: std.bytes.Bytes) -> Option<str> {
-    let .Some(at) = std.bytes.find_byte_opt(heard.view_of(), '\n') else { return .None }
-    let line = text_of(heard.view_of()[0..at])
-    heard.consume(at + 1)
+/// Takes the next whole line out of `heard`, avoiding per-line shifts.
+fn next_line(mut heard: Buffer) -> Option<str> {
+    let rest = heard.view()
+    let .Some(rel) = std.bytes.find_byte_opt(rest, '\n') else { return .None }
+    let line = text_of(rest[0..rel])
+    heard.advance(rel + 1)
+    heard.compact()
     .Some(line)
 }
 

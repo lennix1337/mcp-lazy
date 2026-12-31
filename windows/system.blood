@@ -141,7 +141,7 @@ fn pour(handle: u64, from: u64, to: view std.sync.Sink<Heard>) needs { Kernel } 
     let _ = to.send(Heard { from, bytes: [], ended: true })
 }
 
-fn Proxy.hear(mut p: Proxy, mut heard: std.bytes.Bytes, h: Heard) needs { World } {
+fn Proxy.hear(mut p: Proxy, mut heard: Buffer, h: Heard) needs { World } {
     if h.from == 0 {
         if h.ended { p.closed = true }
         heard.push_bytes(h.bytes.view_of())
@@ -158,7 +158,7 @@ fn Proxy.hear(mut p: Proxy, mut heard: std.bytes.Bytes, h: Heard) needs { World 
 }
 
 fn serve(mut p: Proxy, inbox: view std.sync.Channel<Heard>, readers: view std.sync.Channel<Opened>) needs { World } {
-    let heard = std.bytes.Bytes.new()
+    let heard = Buffer.new()
     while !p.closed {
         for c in mut p.child {
             c.flush()
@@ -169,7 +169,7 @@ fn serve(mut p: Proxy, inbox: view std.sync.Channel<Heard>, readers: view std.sy
         }
         let ms = p.nap()
         // A full pipe does not say when it has room again.
-        if !p.child.is_empty() && p.child[0].unsent.len() > 0 { ms = if ms < 0 { 5 } else { std.num.min(ms, 5) } }
+        if !p.child.is_empty() && p.child[0].has_unsent() { ms = if ms < 0 { 5 } else { std.num.min(ms, 5) } }
         let next = inbox.recv_timeout(if ms < 0 { 3_600_000_000_000 } else { ms.to_u64() * 1_000_000 })
         if next is .Ok(h) { p.hear(mut heard, h) }
         while !p.closed {

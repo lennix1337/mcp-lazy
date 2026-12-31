@@ -88,7 +88,7 @@ pub fn Wire.send(w: Wire, data: [u8]) -> Option<u64> needs { System } {
 }
 
 /// Reads one chunk; returns `(bytes_read, still_open)`.
-fn listen_once(fd: i32, mut into: std.bytes.Bytes, mut room: [u8]) -> (u64, bool) needs { std.os.Libc } {
+fn listen_once(fd: i32, mut into: Buffer, mut room: [u8]) -> (u64, bool) needs { std.os.Libc } {
     let n = std.sys.read_raw(fd, mut room) catch { e => return (0, e.code == std.os.EINTR || e.code == std.os.EAGAIN) }
     if n > 0 { into.push_bytes(room[0..n]) }
     (n, n > 0)
@@ -113,7 +113,7 @@ fn drain_child(mut p: Proxy, mut room: [u8]) needs { World } {
 }
 
 fn serve(mut p: Proxy, signals: std.sys.SignalWatcher) needs { World, std.sys.Signals } {
-    let heard = std.bytes.Bytes.new()
+    let heard = Buffer.new()
     let room: [u8; 65_536] = [0; 65_536]
     let bell = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
     while !p.closed {
@@ -123,7 +123,7 @@ fn serve(mut p: Proxy, signals: std.sys.SignalWatcher) needs { World, std.sys.Si
         ends.items[3] = std.os.PollFd { fd: -1, events: 0, revents: 0 }
         for c in p.child {
             ends.items[2] = std.os.PollFd { fd: c.wire.output, events: std.os.POLLIN, revents: 0 }
-            if c.unsent.len() > 0 { ends.items[3] = std.os.PollFd { fd: c.wire.input, events: std.os.POLLOUT, revents: 0 } }
+            if c.has_unsent() { ends.items[3] = std.os.PollFd { fd: c.wire.input, events: std.os.POLLOUT, revents: 0 } }
         }
         let count = std.os.Libc.poll(mut ends, std.ffi.CNfds.from_u64(4), p.nap()) catch { _ => 0 }
         let read_child = false

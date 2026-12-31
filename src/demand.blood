@@ -17,7 +17,7 @@ pub fn on_demand_list(list: str, server: str) -> str {
     if names.is_empty() || names.contains(DESCRIBE) || names.contains(CALL) { return list.clone() }
     let first = quoted("Returns the description and arguments of tools of the $server server. Call it before using a tool for the first time. Tools: ${std.text.join(names, ", ")}.")
     let second = quoted("Runs one tool of the $server server, with the name and arguments that describe_tools gave.")
-    "{\"tools\":[{\"name\":\"$DESCRIBE\",\"description\":$first,\"inputSchema\":{\"type\":\"object\",\"properties\":{\"names\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1}},\"required\":[\"names\"]},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"$CALL\",\"description\":$second,\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"name\",\"arguments\"]}}]}"
+    with_member(list, "tools", "[{\"name\":\"$DESCRIBE\",\"description\":$first,\"inputSchema\":{\"type\":\"object\",\"properties\":{\"names\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1}},\"required\":[\"names\"]},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"$CALL\",\"description\":$second,\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"name\",\"arguments\"]}}]")
 }
 
 fn definition(tool: str) -> str { "{\"name\":${member(tool, "name") ?? "\"\""},\"description\":${member(tool, "description") ?? "\"\""},\"inputSchema\":${member(tool, "inputSchema") ?? "{}"}}" }
@@ -31,6 +31,12 @@ fn guessed(tool: str, arguments: str) -> str {
     if more != "false" { return "" }
     for k in keys(arguments) { if member(properties, k) is .None { return "there is no argument ${quoted(k)}" } }
     ""
+}
+
+/// One of the two tools that stand for the list: only these need the list to be understood.
+pub fn virtual_call(params: str) -> bool {
+    let asked = text_member(params, "name") ?? ""
+    asked == DESCRIBE || asked == CALL
 }
 
 pub enum Demand { Pass, Rewrite(str), Say(str) }

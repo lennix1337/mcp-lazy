@@ -33,7 +33,7 @@ function fixture(t) {
     rmSync(home, { recursive: true, force: true });
   });
 
-  function run({ onDemand = false, idle = '10', marker = 'argument with spaces', protocol = initParams.protocolVersion, requestTimeout, initializeDelayMs = 0, version } = {}) {
+  function run({ onDemand = false, idle = '10', marker = 'argument with spaces', protocol = initParams.protocolVersion, requestTimeout, initializeDelayMs = 0, version, modern = '' } = {}) {
     const flags = ['--idle-min', idle];
     if (onDemand) flags.push('--on-demand-tools');
     if (requestTimeout !== undefined) flags.push('--request-timeout-min', requestTimeout);
@@ -42,6 +42,7 @@ function fixture(t) {
       env: {
         ...process.env, HOME: home, USERPROFILE: home, NODE_OPTIONS: '', MCP_LAZY_FIXTURE: 'inherited',
         MCP_LAZY_FIXTURE_PROTOCOL: protocol, MCP_LAZY_FIXTURE_VERSION: version, MCP_LAZY_FIXTURE_INITIALIZE_DELAY_MS: String(initializeDelayMs),
+        MCP_LAZY_FIXTURE_MODERN: modern,
       },
     });
     const closed = once(child, 'close');
@@ -137,6 +138,38 @@ test('a cold start initializes the server and writes a reusable discovery cache'
   const differentArgs = f.run({ marker: 'different arguments' });
   await differentArgs.initialize();
   assert.equal(f.pids().length, 2, 'different real args must miss the cache');
+});
+
+const modernMeta = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} };
+
+test('2026-07-28 requests need no initialize, and discovery and lists are then cached', options, async t => {
+  const f = fixture(t);
+  for (const cold of [true, false]) {
+    const client = f.run({ modern: '1' });
+    client.request(1, 'server/discover', { _meta: modernMeta });
+    assert.deepEqual((await client.next()).result.supportedVersions, ['2026-07-28']);
+    client.request(2, 'tools/list', { _meta: modernMeta });
+    assert.equal((await client.next()).result.tools[0].name, 'echo');
+    if (cold) {
+      client.request(3, 'tools/call', { name: 'echo', arguments: { text: 'no handshake' }, _meta: modernMeta });
+      assert.equal((await client.next()).result.value, 'no handshake');
+    }
+    await client.close();
+    assert.equal(f.pids().length, 1);
+    assert.deepEqual(f.records().flatMap(event => event.method ?? []), ['server/discover', 'tools/list', 'tools/call']);
+  }
+});
+
+test('an older server refuses server/discover, and the fallback then starts no child', options, async t => {
+  const f = fixture(t);
+  for (const cold of [true, false]) {
+    const client = f.run();
+    client.request(9, 'server/discover', { _meta: modernMeta });
+    assert.equal((await client.next()).error?.code, -32601);
+    await client.initialize();
+    await client.close();
+    assert.equal(f.pids().length, 2, cold ? 'one process for the probe, a fresh one for the session' : 'nothing new');
+  }
 });
 
 test('cached initialize and advertised lists start no child', options, async t => {

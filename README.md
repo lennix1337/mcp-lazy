@@ -21,7 +21,19 @@ It is one native program with no runtime to install, written in [Blood](https://
 
 ## Install
 
-There are no prebuilt binaries yet. The build script downloads the pinned Blood compiler, checks its checksum, builds, runs the tests and installs to `~/.local/bin`.
+With npm, on Linux (x86-64 or arm64) and Windows (x86-64):
+
+```sh
+npm install -g @lennix1337/mcp-lazy
+```
+
+The package carries the native program and runs no install script. On Linux with Node 22.15 or newer, the program replaces the Node process that starts it. On Windows that Node process stays open beside it; to avoid its memory, use the binary below.
+
+Without npm, download the binary for your system from the [latest release](https://github.com/lennix1337/mcp-lazy/releases/latest), check it against `SHA256SUMS` and put it on your `PATH` as `mcp-lazy` (`mcp-lazy.exe` on Windows). On Linux, also run `chmod +x` on it.
+
+### From source
+
+The build script downloads the pinned Blood compiler, checks its checksum, builds, runs the tests and installs to `~/.local/bin`.
 
 Linux (x86-64 or arm64), with Clang 16 or newer and Node 24:
 

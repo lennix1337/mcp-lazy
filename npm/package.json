@@ -1,0 +1,13 @@
+{
+  "name": "@lennix1337/mcp-lazy",
+  "version": "0.1.0",
+  "description": "Stdio MCP servers start when an agent uses them, not when a session opens. A small native proxy",
+  "license": "MIT",
+  "os": ["linux", "win32"],
+  "bin": { "mcp-lazy": "launch.js" },
+  "files": ["bin/", "launch.js"],
+  "keywords": ["mcp", "mcp-server", "model-context-protocol", "proxy", "lazy", "claude-code", "codex", "ai-agents"],
+  "repository": { "type": "git", "url": "git+https://github.com/lennix1337/mcp-lazy.git" },
+  "homepage": "https://github.com/lennix1337/mcp-lazy#readme",
+  "publishConfig": { "access": "public" }
+}

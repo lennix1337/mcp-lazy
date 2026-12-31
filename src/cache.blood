@@ -4,11 +4,16 @@ namespace lazy
 pub struct Listed { method: str, result: str }
 pub struct Known { requested: str, version: str, initialize: str, lists: Vec<Listed> }
 /// The same, for protocol 2026-07-28 and one `declared` client. `discover` holds the `result` or the `error` member of the answer,
-/// empty while unknown; a refusal the server never said itself lasts `until` a wall-clock time. `server` is the last `serverInfo` seen.
+/// empty while unknown. A refusal other than "method not found" lasts `until` a wall-clock time; 0 never ends. `server` is the last `serverInfo` seen.
 pub struct Modern { asked: str, discover: str, until: i64, server: str, lists: Vec<Listed> }
 pub struct Place { parent: str, dir: str, file: str, alone: str }
 
 pub fn Modern.none(asked: str) -> Modern { Modern { asked: asked.clone(), discover: "", until: 0, server: "", lists: [] } }
+
+/// The kept answer to `server/discover`; empty when there is none or its time is over, also in a proxy that stays open.
+pub fn Modern.discovery(m: Modern) -> str needs { std.sys.Clock } {
+    if m.until == 0 || std.time.wall_ns() < m.until { m.discover.clone() } else { "" }
+}
 
 pub fn kind_of(method: str) -> str {
     match method { "tools/list" => "tools", "resources/list" => "resources", "prompts/list" => "prompts", _ => "" }
@@ -96,12 +101,11 @@ pub fn Place.load(p: Place) -> Option<Known> needs { std.sys.Fs, std.sys.Stdio }
     .None
 }
 
-pub fn Place.load_alone(p: Place) -> Modern needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+pub fn Place.load_alone(p: Place) -> Modern needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(saved) = saved_in(p.alone) else { return Modern.none("") }
     let discover = member(saved, "discover") ?? ""
     let until = std.num.parse_i64(member(saved, "until") ?? "0") ?? 0
-    let kept = discover.starts_with("{") && (until == 0 || std.time.wall_ns() < until)
-    Modern { asked: text_member(saved, "asked") ?? "", discover: if kept { discover } else { "" }, until: if kept { until } else { 0 }, server: member(saved, "server") ?? "", lists: lists_in(saved) }
+    Modern { asked: text_member(saved, "asked") ?? "", discover: if discover.starts_with("{") { discover } else { "" }, until, server: member(saved, "server") ?? "", lists: lists_in(saved) }
 }
 
 fn written(lists: Vec<Listed>) -> str {

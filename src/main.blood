@@ -4,6 +4,7 @@ namespace lazy
 const USAGE: str = "Usage: mcp-lazy [--idle-min N] [--request-timeout-min N] [--on-demand-tools] -- <command> [args...]"
 const INTERRUPTED: str = "{\"code\":-32000,\"message\":\"MCP child disconnected; request was not replayed\"}"
 const TIMED_OUT: str = "MCP child request timed out; request was not replayed"
+const CALLBACK_TIMED_OUT: str = "MCP client request timed out"
 const VERSION_CHANGED: str = "{\"code\":-32000,\"message\":\"MCP child protocol version changed; reconnect to initialize again\"}"
 const NO_DISCOVER: str = "{\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"
 /// How long a probe stays refused when the server did not say "method not found": it may have failed only that time.
@@ -616,7 +617,8 @@ fn Proxy.from_child(mut p: Proxy, line: str) needs { World } {
     if id is .Some(original) {
         p.callbacks = p.callbacks + 1
         let mapped = quoted("mcp-lazy/${p.callbacks}")
-        for c in mut p.child { c.callbacks.push(Callback { id: original.clone(), mapped: mapped.clone() }) }
+        let until = std.sys.Clock.now() + p.options.patience
+        for c in mut p.child { c.callbacks.push(Callback { id: original.clone(), mapped: mapped.clone(), until }) }
         p.send(with_member(message, "id", mapped))
     } else if method == "notifications/cancelled" {
         let params = member(message, "params") ?? "{}"
@@ -677,11 +679,25 @@ fn Proxy.expire(mut p: Proxy) needs { World } {
         p.settle(w, .Error(error_of("-32000", TIMED_OUT)))
         if !opening { p.tell("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id,\"reason\":${quoted(TIMED_OUT)}}}") }
     }
+    while true {
+        let expired: Option<str> = .None
+        for c in mut p.child {
+            for i in 0..c.callbacks.len() {
+                if c.callbacks[i].until <= now {
+                    if (try c.callbacks.remove(i)) is .Ok(cb) { expired = .Some(cb.id) }
+                    break
+                }
+            }
+        }
+        let .Some(id) = expired else { break }
+        p.tell("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":${error_of("-32000", CALLBACK_TIMED_OUT)}}")
+        p.rest()
+    }
     if !p.child.is_empty() {
         let over = (p.child[0].idle_at ?? now + 1) <= now
         let gone_long = false
         for c in mut p.child {
-            if c.exited_at is .Some(since) { gone_long = since + EXIT_DRAIN <= now } else if !c.pending.is_empty() && c.gone() { c.exited_at = .Some(now) }
+            if c.exited_at is .Some(since) { gone_long = since + EXIT_DRAIN <= now } else if (!c.pending.is_empty() || !c.callbacks.is_empty()) && c.gone() { c.exited_at = .Some(now) }
         }
         if over || p.child[0].broken || gone_long { p.drop_child(INTERRUPTED) }
     }
@@ -699,6 +715,7 @@ fn Proxy.nap(p: Proxy) -> i32 needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     if c.exited_at is .Some(since) { until = .Some(std.num.min(until ?? since + EXIT_DRAIN, since + EXIT_DRAIN)) }
     for i in 0..c.pending.len() { until = .Some(std.num.min(std.num.min(until ?? c.pending[i].until, c.pending[i].until), now + EXIT_CHECK)) }
+    for i in 0..c.callbacks.len() { until = .Some(std.num.min(std.num.min(until ?? c.callbacks[i].until, c.callbacks[i].until), now + EXIT_CHECK)) }
     let .Some(at) = until else { return -1 }
     if at <= now { 0 } else { std.num.min((at - now) / 1_000_000 + 1, 2_000_000_000).to_i32() }
 }

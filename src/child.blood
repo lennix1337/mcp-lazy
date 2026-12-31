@@ -4,7 +4,7 @@ namespace lazy
 /// `Listing` names the list and, for protocol 2026-07-28, the version it was asked in.
 pub enum Waiting { Opening, Listing(str, str), Asked(str) }
 pub struct Pending { id: u64, what: Waiting, until: u64 }
-pub struct Callback { id: str, mapped: str }
+pub struct Callback { id: str, mapped: str, until: u64 }
 
 pub struct Child {
     wire: Wire

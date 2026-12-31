@@ -16,8 +16,6 @@ const args = process.argv.slice(2);
 
 if (process.platform !== "win32" && process.execve) {
   // The program takes the place of this Node process, so only the program stays in memory.
-  process.removeAllListeners("warning");
-  process.on("warning", () => {});
   process.execve(program, [program, ...args]);
 }
 const child = spawn(program, args, { stdio: "inherit", windowsHide: true });
@@ -26,4 +24,9 @@ child.on("error", (error) => {
   process.exit(1);
 });
 child.on("exit", (code) => process.exit(code ?? 1));
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => child.kill(signal));
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  process.on(signal, () => {
+    // The Windows console sends Ctrl+C to the program too, and kill() there would end it before it stops its server.
+    if (process.platform !== "win32") child.kill(signal);
+  });
+}

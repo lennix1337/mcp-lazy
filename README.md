@@ -8,16 +8,33 @@
 
 <sub>Click for the version with sound. The film is [a Blood program too](film/).</sub>
 
-Every agent session starts every stdio MCP server in its configuration, and most sessions never call most of them. `mcp-lazy` stands in front of a server. It answers `initialize` and the tool, resource and prompt lists from a small cache, starts the real server on the first call, and stops it after some idle time.
+## The problem
+
+Claude Code, Codex, Cursor and other agents start **every** MCP server in your configuration each time you open a session. Most sessions never call most of them, but you still pay: each server holds its memory until the session closes, and each open session has its own copy.
+
+## What it does
+
+`mcp-lazy` is a small program that you put in front of a server. To the agent nothing changes: it sees the same tools.
+
+1. **You open a session.** `mcp-lazy` answers with the tool list it saved earlier. The real server stays off.
+2. **The agent calls a tool.** `mcp-lazy` starts the server, passes the call on and returns the answer.
+3. **Nobody calls it for 10 minutes.** `mcp-lazy` stops the server. The next call starts it again.
+
+## What you gain
 
 | One idle session on Windows | Direct | Behind `mcp-lazy` |
 |---|---:|---:|
 | [GeneXus MCP](https://github.com/lennix1337/Genexus18MCP), through `npx` | about 230 MB, 3 s to open | 7 MB, 13 ms |
 | Plane MCP (Python) | about 130 MB, 3 s to open | 7 MB, 11 ms |
 
-On Linux an idle `mcp-lazy` takes about 1 MB. While idle it uses no CPU.
+- **Memory.** By the numbers above, three open sessions with both servers go from about 1 GB to about 40 MB. On Linux an idle `mcp-lazy` takes about 2 MB. It uses no CPU while idle.
+- **Tools ready at once.** The list comes from a file, not from a server that is still starting.
+- **Fewer tokens, if your client needs it.** [`--on-demand-tools`](#fewer-tokens---on-demand-tools) cut the input of a task from 92,000 to 15,000 tokens in our test.
+- **One line to adopt.** You change the command in your configuration. The server stays as it is.
 
-It is one native program with no runtime to install, written in [Blood](https://github.com/anomalyco/blood). It is not related to the npm package of the same name.
+**Use it if** you have several MCP servers, keep several sessions open, or are short of memory. **Skip it if** you have one light server that you call in every session: you would gain little, and the first call waits for the server to start.
+
+It is one native program, written in [Blood](https://github.com/anomalyco/blood). It is not related to the npm package named `mcp-lazy`, without the `@lennix1337/`.
 
 ## Install
 
@@ -29,7 +46,7 @@ npm install -g @lennix1337/mcp-lazy
 
 The package carries the native program and runs no install script. On Linux with Node 22.15 or newer, the program replaces the Node process that starts it. On Windows that Node process stays open beside it; to avoid its memory, use the binary below.
 
-Without npm, download the binary for your system from the [latest release](https://github.com/lennix1337/mcp-lazy/releases/latest), check it against `SHA256SUMS` and put it on your `PATH` as `mcp-lazy` (`mcp-lazy.exe` on Windows). On Linux, also run `chmod +x` on it.
+Without npm, download the binary for your system from the [latest release](https://github.com/lennix1337/mcp-lazy/releases/latest), check it against `SHA256SUMS` and put it on your `PATH` as `mcp-lazy` (`mcp-lazy.exe` on Windows). On Linux, also run `chmod +x` on it. The Linux programs need glibc 2.34 or newer (Ubuntu 22.04, Debian 12); Alpine is not supported.
 
 ### From source
 

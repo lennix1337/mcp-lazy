@@ -1,7 +1,7 @@
 {
   "name": "@lennix1337/mcp-lazy",
   "version": "0.1.0",
-  "description": "Stdio MCP servers start when an agent uses them, not when a session opens. A small native proxy",
+  "description": "Start MCP servers only when your agent calls them. Same tools, a few MB per idle server instead of hundreds, for Claude Code, Codex and any stdio MCP client",
   "license": "MIT",
   "os": ["linux", "win32"],
   "bin": { "mcp-lazy": "launch.js" },

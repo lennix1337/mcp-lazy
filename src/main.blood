@@ -224,9 +224,9 @@ fn Proxy.ready(mut p: Proxy, answer: Answer) needs { World } {
     }
     if outcome is .Result(_) {
         for c in mut p.child { c.accepted = true }
-        p.fell_back()
         if p.initialized { p.activate() }
         p.renew(outcome)
+        p.fell_back()
     } else if !p.child.is_empty() && !p.child[0].pending.is_empty() {
         // A 2026-07-28 request is still waiting in this process.
         for c in mut p.child { c.greeted = false }
@@ -255,8 +255,10 @@ fn Proxy.renew(mut p: Proxy, outcome: Answer) needs { World } {
     p.known = [Known { requested: old.requested.clone(), version: old.version.clone(), initialize: result, lists: [] }]
     p.save()
     p.drop_alone()
-    for i in 0..old.lists.len() { p.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/${kind_of(old.lists[i].method)}/list_changed\"}") }
-    p.ask_lists()
+    if p.initialized {
+        for i in 0..old.lists.len() { p.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/${kind_of(old.lists[i].method)}/list_changed\"}") }
+        p.ask_lists()
+    }
 }
 
 /// Asks the server for the lists missing from the cache.
@@ -661,11 +663,15 @@ fn Proxy.expire(mut p: Proxy) needs { World } {
         p.settle(w, .Error(error_of("-32000", TIMED_OUT)))
         if !opening { p.tell("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id,\"reason\":${quoted(TIMED_OUT)}}}") }
     }
-    if p.deferred && (p.child.is_empty() || p.child[0].pending.is_empty()) { p.connect() }
-    if p.child.is_empty() { return }
-    let over = (p.child[0].idle_at ?? now + 1) <= now
-    let dead = p.child[0].broken || !p.child[0].pending.is_empty() && p.child[0].gone()
-    if over || dead { p.drop_child(INTERRUPTED) }
+    if !p.child.is_empty() {
+        let over = (p.child[0].idle_at ?? now + 1) <= now
+        let dead = p.child[0].broken || !p.child[0].pending.is_empty() && p.child[0].gone()
+        if over || dead { p.drop_child(INTERRUPTED) }
+    }
+    if p.deferred && (p.child.is_empty() || p.child[0].pending.is_empty()) {
+        p.connect()
+        if !p.child.is_empty() && p.child[0].broken { p.drop_child(INTERRUPTED) }
+    }
 }
 
 /// How long the loop may sleep, in milliseconds; -1 means until someone speaks.

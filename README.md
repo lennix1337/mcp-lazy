@@ -10,7 +10,7 @@
 
 ## The problem
 
-Claude Code, Codex, Cursor and other agents start **every** MCP server in your configuration each time you open a session. Most sessions never call most of them, but you still pay: each server holds its memory until the session closes, and each open session has its own copy.
+Claude Code, Codex, Cursor and other agents start **every** local (stdio) MCP server in your configuration each time you open a session. Most sessions never call most of them, but you still pay: each server holds its memory until the session closes, and each open session has its own copy.
 
 ## What it does
 

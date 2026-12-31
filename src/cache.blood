@@ -104,8 +104,9 @@ pub fn Place.load(p: Place) -> Option<Known> needs { std.sys.Fs, std.sys.Stdio }
 pub fn Place.load_alone(p: Place) -> Modern needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(saved) = saved_in(p.alone) else { return Modern.none("") }
     let discover = member(saved, "discover") ?? ""
+    let valid_discover = discover.starts_with("{") && (member(discover, "result") is .Some(_) || member(discover, "error") is .Some(_))
     let until = std.num.parse_i64(member(saved, "until") ?? "0") ?? 0
-    Modern { asked: text_member(saved, "asked") ?? "", discover: if discover.starts_with("{") { discover } else { "" }, until, server: member(saved, "server") ?? "", lists: lists_in(saved) }
+    Modern { asked: text_member(saved, "asked") ?? "", discover: if valid_discover { discover } else { "" }, until, server: member(saved, "server") ?? "", lists: lists_in(saved) }
 }
 
 fn written(lists: Vec<Listed>) -> str {
@@ -116,7 +117,13 @@ fn written(lists: Vec<Listed>) -> str {
 
 fn Place.write(p: Place, file: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
     try {
-        for dir in [p.parent.clone(), p.dir.clone()] { if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0x1c0)? } }
+        for dir in [p.parent.clone(), p.dir.clone()] {
+            if !std.sys.Fs.exists(dir)? {
+                if (try std.sys.Fs.create_dir_mode(dir, 0x1c0)) is .Err(e) {
+                    if e.kind != .Exists { fail e }
+                }
+            }
+        }
         let f = std.sys.AtomicFile.create(file, 0x180)?
         let done = try { f.write_all(bytes_of(text))? }
         if done is .Ok(_) { f.commit()? } else {

@@ -4,11 +4,13 @@ namespace lazy
 const USAGE: str = "Usage: mcp-lazy [--idle-min N] [--request-timeout-min N] [--on-demand-tools] -- <command> [args...]"
 const INTERRUPTED: str = "{\"code\":-32000,\"message\":\"MCP child disconnected; request was not replayed\"}"
 const TIMED_OUT: str = "MCP child request timed out; request was not replayed"
+const CALLBACK_TIMED_OUT: str = "MCP client request timed out"
 const VERSION_CHANGED: str = "{\"code\":-32000,\"message\":\"MCP child protocol version changed; reconnect to initialize again\"}"
 const NO_DISCOVER: str = "{\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"
 /// How long a probe stays refused when the server did not say "method not found": it may have failed only that time.
 const PROBE_AGAIN: i64 = 3_600_000_000_000
 const EXIT_CHECK: u64 = 1_000_000_000
+const EXIT_DRAIN: u64 = 100_000_000
 
 pub bundle World = { System, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
 
@@ -36,6 +38,7 @@ struct Proxy {
     notified: bool
     initialized: bool
     child: Vec<Child>
+    next_child: u64
     calls: Vec<Call>
     callbacks: u64
     closed: bool
@@ -69,7 +72,7 @@ fn Proxy.new(options: Options, home: str) -> Proxy needs { World } {
     let place = place_of(home, options.command)
     let known: Vec<Known> = if place.load() is .Some(k) { [k] } else { [] }
     let alone = place.load_alone()
-    Proxy { options: options.clone(), place, known, alone, probe: "", refusal: "", deferred: false, first: .None, requested: "", opening: .None, advertised: .None, reconnect: false, notified: false, initialized: false, child: [], calls: [], callbacks: 0, closed: false }
+    Proxy { options: options.clone(), place, known, alone, probe: "", refusal: "", deferred: false, first: .None, requested: "", opening: .None, advertised: .None, reconnect: false, notified: false, initialized: false, child: [], next_child: 0, calls: [], callbacks: 0, closed: false }
 }
 
 fn Proxy.send(mut p: Proxy, message: str) needs { World } {
@@ -171,7 +174,8 @@ fn Proxy.drop_child(mut p: Proxy, why: str) needs { World } {
 /// The server process, with no handshake yet. False when it cannot be started.
 fn Proxy.start(mut p: Proxy) -> bool needs { World } {
     if !p.child.is_empty() { return true }
-    let started: Option<Child> = try { .Some(Child.start(p.options.command)?) } catch { e => {
+    p.next_child = p.next_child + 1
+    let started: Option<Child> = try { .Some(Child.start(p.options.command, p.next_child)?) } catch { e => {
         warn("MCP child failed (${e.name()})")
         .None
     } }
@@ -182,9 +186,17 @@ fn Proxy.start(mut p: Proxy) -> bool needs { World } {
     false
 }
 
+/// Reaps an idle child that has already exited (for example when a descendant still holds stdout open) before sending new work to it.
+fn Proxy.prune_dead(mut p: Proxy) needs { World } {
+    if !p.child.is_empty() && p.child[0].pending.is_empty() && p.child[0].callbacks.is_empty() && (p.child[0].broken || p.child[0].gone()) {
+        p.drop_child(INTERRUPTED)
+    }
+}
+
 /// Starts the server and opens a session in it, once.
 fn Proxy.connect(mut p: Proxy) needs { World } {
     p.deferred = false
+    p.prune_dead()
     if !p.child.is_empty() && p.child[0].spent {
         if !p.child[0].pending.is_empty() {
             p.deferred = true
@@ -222,9 +234,9 @@ fn Proxy.ready(mut p: Proxy, answer: Answer) needs { World } {
     }
     if outcome is .Result(_) {
         for c in mut p.child { c.accepted = true }
-        p.fell_back()
         if p.initialized { p.activate() }
         p.renew(outcome)
+        p.fell_back()
     } else if !p.child.is_empty() && !p.child[0].pending.is_empty() {
         // A 2026-07-28 request is still waiting in this process.
         for c in mut p.child { c.greeted = false }
@@ -253,8 +265,10 @@ fn Proxy.renew(mut p: Proxy, outcome: Answer) needs { World } {
     p.known = [Known { requested: old.requested.clone(), version: old.version.clone(), initialize: result, lists: [] }]
     p.save()
     p.drop_alone()
-    for i in 0..old.lists.len() { p.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/${kind_of(old.lists[i].method)}/list_changed\"}") }
-    p.ask_lists()
+    if p.initialized {
+        for i in 0..old.lists.len() { p.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/${kind_of(old.lists[i].method)}/list_changed\"}") }
+        p.ask_lists()
+    }
 }
 
 /// Asks the server for the lists missing from the cache.
@@ -400,6 +414,7 @@ fn Proxy.route_alone(mut p: Proxy, move call: Call) needs { World } {
         p.refusal = ""
     }
     if p.from_cache(call) || p.on_demand(mut call) { return }
+    p.prune_dead()
     if p.start() { p.pass(call) } else { p.refuse(call.id, INTERRUPTED) }
 }
 
@@ -410,6 +425,7 @@ fn Proxy.route(mut p: Proxy, move call: Call) needs { World } {
         return
     }
     if p.from_cache(call) || p.on_demand(mut call) { return }
+    p.prune_dead()
     if p.child_accepted() { p.pass(call) } else {
         call.stage = .Ready
         p.calls.push(call)
@@ -488,7 +504,10 @@ fn Proxy.notice(mut p: Proxy, message: str, method: str) needs { World } {
         return
     }
     if method != "notifications/cancelled" {
-        if p.child_active() { p.tell(message) }
+        if p.child_active() {
+            p.tell(message)
+            p.rest()
+        }
         return
     }
     let params = member(message, "params") ?? "{}"
@@ -598,7 +617,8 @@ fn Proxy.from_child(mut p: Proxy, line: str) needs { World } {
     if id is .Some(original) {
         p.callbacks = p.callbacks + 1
         let mapped = quoted("mcp-lazy/${p.callbacks}")
-        for c in mut p.child { c.callbacks.push(Callback { id: original.clone(), mapped: mapped.clone() }) }
+        let until = std.sys.Clock.now() + p.options.patience
+        for c in mut p.child { c.callbacks.push(Callback { id: original.clone(), mapped: mapped.clone(), until }) }
         p.send(with_member(message, "id", mapped))
     } else if method == "notifications/cancelled" {
         let params = member(message, "params") ?? "{}"
@@ -639,11 +659,13 @@ fn checked(line: str) -> Option<str> needs { std.sys.Stdio } {
     if (text_member(message, "jsonrpc") ?? "") == "2.0" { .Some(message) } else { .None }
 }
 
-/// Takes the next whole line out of `heard`.
-fn next_line(mut heard: std.bytes.Bytes) -> Option<str> {
-    let .Some(at) = std.bytes.find_byte_opt(heard.view_of(), '\n') else { return .None }
-    let line = text_of(heard.view_of()[0..at])
-    heard.consume(at + 1)
+/// Takes the next whole line out of `heard`, avoiding per-line shifts.
+fn next_line(mut heard: Buffer) -> Option<str> {
+    let rest = heard.view()
+    let .Some(rel) = std.bytes.find_byte_opt(rest, '\n') else { return .None }
+    let line = text_of(rest[0..rel])
+    heard.advance(rel + 1)
+    heard.compact()
     .Some(line)
 }
 
@@ -659,11 +681,32 @@ fn Proxy.expire(mut p: Proxy) needs { World } {
         p.settle(w, .Error(error_of("-32000", TIMED_OUT)))
         if !opening { p.tell("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id,\"reason\":${quoted(TIMED_OUT)}}}") }
     }
-    if p.deferred && (p.child.is_empty() || p.child[0].pending.is_empty()) { p.connect() }
-    if p.child.is_empty() { return }
-    let over = (p.child[0].idle_at ?? now + 1) <= now
-    let dead = p.child[0].broken || !p.child[0].pending.is_empty() && p.child[0].gone()
-    if over || dead { p.drop_child(INTERRUPTED) }
+    while true {
+        let expired: Option<str> = .None
+        for c in mut p.child {
+            for i in 0..c.callbacks.len() {
+                if c.callbacks[i].until <= now {
+                    if (try c.callbacks.remove(i)) is .Ok(cb) { expired = .Some(cb.id) }
+                    break
+                }
+            }
+        }
+        let .Some(id) = expired else { break }
+        p.tell("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":${error_of("-32000", CALLBACK_TIMED_OUT)}}")
+        p.rest()
+    }
+    if !p.child.is_empty() {
+        let over = (p.child[0].idle_at ?? now + 1) <= now
+        let gone_long = false
+        for c in mut p.child {
+            if c.exited_at is .Some(since) { gone_long = since + EXIT_DRAIN <= now } else if (!c.pending.is_empty() || !c.callbacks.is_empty()) && c.gone() { c.exited_at = .Some(now) }
+        }
+        if over || p.child[0].broken || gone_long { p.drop_child(INTERRUPTED) }
+    }
+    if p.deferred && (p.child.is_empty() || p.child[0].pending.is_empty()) {
+        p.connect()
+        if !p.child.is_empty() && p.child[0].broken { p.drop_child(INTERRUPTED) }
+    }
 }
 
 /// How long the loop may sleep, in milliseconds; -1 means until someone speaks.
@@ -672,7 +715,9 @@ fn Proxy.nap(p: Proxy) -> i32 needs { std.sys.Clock } {
     let c = p.child[0]
     let until: Option<u64> = c.idle_at
     let now = std.sys.Clock.now()
+    if c.exited_at is .Some(since) { until = .Some(std.num.min(until ?? since + EXIT_DRAIN, since + EXIT_DRAIN)) }
     for i in 0..c.pending.len() { until = .Some(std.num.min(std.num.min(until ?? c.pending[i].until, c.pending[i].until), now + EXIT_CHECK)) }
+    for i in 0..c.callbacks.len() { until = .Some(std.num.min(std.num.min(until ?? c.callbacks[i].until, c.callbacks[i].until), now + EXIT_CHECK)) }
     let .Some(at) = until else { return -1 }
     if at <= now { 0 } else { std.num.min((at - now) / 1_000_000 + 1, 2_000_000_000).to_i32() }
 }

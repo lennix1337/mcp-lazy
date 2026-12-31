@@ -35,7 +35,7 @@ const NO_WINDOW: u32 = 0x0800_0000
 const NO_WAIT: u32 = 1
 const ROOM: u32 = 1_048_576
 
-pub struct Wire { serial: u64, process: u64, job: u64, input: u64, output: u64 }
+pub struct Wire { serial: u64, process: u64, job: u64, input: u64, output: u64, watched: bool }
 
 /// One argument, quoted the way Windows programs read it back.
 fn argument(text: str) -> str {
@@ -78,7 +78,11 @@ pub fn Wire.open(command: Vec<str>, serial: u64) -> Wire needs { System } fails 
     let _ = Kernel.pipe_mode(input, mut mode, 0, 0)
     let job = Kernel.create_job(0, 0)
     let limits = JobLimits { times: [0; 2], flags: KILL_ON_CLOSE, pad: 0, rest: [0; 15] }
-    let _ = Kernel.limit_job(job, 9, mut limits, 144)
+    if job == 0 || Kernel.limit_job(job, 9, mut limits, 144) == 0 {
+        for h in [its_in, input, output, its_out] { let _ = Kernel.close(h) }
+        if job != 0 { let _ = Kernel.close(job) }
+        fail lost()
+    }
     let startup = Startup { size: 104, pad: 0, names: [0; 3], place: [0; 8], pad2: [0; 2], input: its_in, output: its_out, error: Kernel.std_handle(0xFFFF_FFF4) }
     // STARTF_USESTDHANDLES
     startup.place[7] = 0x100
@@ -99,15 +103,16 @@ pub fn Wire.open(command: Vec<str>, serial: u64) -> Wire needs { System } fails 
     }
     let _ = Kernel.resume(made.thread)
     let _ = Kernel.close(made.thread)
-    Wire { serial, process: made.process, job, input, output }
+    Wire { serial, process: made.process, job, input, output, watched: false }
 }
 
-/// Closes the input, which is how MCP asks a server to leave, waits a moment and kills what is left in the job. The output is closed by its reader, once it reaches the end.
+/// Closes the input, which is how MCP asks a server to leave, waits a moment and kills what is left in the job. The output is closed by its reader once handed off, or here if never handed off.
 pub fn Wire.kill(w: Wire) needs { System } {
     let _ = Kernel.close(w.input)
     let _ = Kernel.wait(w.process, 500)
     let _ = Kernel.end_job(w.job, 1)
     let _ = Kernel.wait(w.process, 3000)
+    if !w.watched { let _ = Kernel.close(w.output) }
     for h in [w.process, w.job] { let _ = Kernel.close(h) }
 }
 
@@ -123,9 +128,10 @@ pub fn Wire.send(w: Wire, data: [u8]) -> Option<u64> needs { System } {
 /// A piece that arrived: `from` zero is the client, any other number is the server with that serial.
 struct Heard { from: u64, bytes: Vec<u8>, ended: bool }
 struct Opened { serial: u64, output: u64 }
+linear struct ChildReader { rx: std.sync.Receiver<Opened>, tx: std.sync.Sink<Heard> }
 
 /// Reads to the end and tells the loop about each piece.
-fn pour(handle: u64, from: u64, to: view std.sync.Channel<Heard>) needs { Kernel } {
+fn pour(handle: u64, from: u64, to: view std.sync.Sink<Heard>) needs { Kernel } {
     let room: Vec<u8> = Vec.filled(65_536, 0)
     while true {
         let got: u32 = 0
@@ -135,7 +141,7 @@ fn pour(handle: u64, from: u64, to: view std.sync.Channel<Heard>) needs { Kernel
     let _ = to.send(Heard { from, bytes: [], ended: true })
 }
 
-fn Proxy.hear(mut p: Proxy, mut heard: std.bytes.Bytes, h: Heard) needs { World } {
+fn Proxy.hear(mut p: Proxy, mut heard: Buffer, h: Heard) needs { World } {
     if h.from == 0 {
         if h.ended { p.closed = true }
         heard.push_bytes(h.bytes.view_of())
@@ -143,39 +149,38 @@ fn Proxy.hear(mut p: Proxy, mut heard: std.bytes.Bytes, h: Heard) needs { World 
         return
     }
     if p.child.is_empty() || p.child[0].wire.serial != h.from { return }
-    for c in mut p.child { c.heard.push_bytes(h.bytes.view_of()) }
-    while p.child_line() is .Some(line) { p.from_child(line) }
+    if !h.bytes.is_empty() {
+        for c in mut p.child { c.heard.push_bytes(h.bytes.view_of()) }
+        p.rest()
+    }
+    while !p.closed && p.child_line() is .Some(line) { p.from_child(line) }
     if h.ended && !p.child.is_empty() && p.child[0].wire.serial == h.from { p.drop_child(INTERRUPTED) }
 }
 
 fn serve(mut p: Proxy, inbox: view std.sync.Channel<Heard>, readers: view std.sync.Channel<Opened>) needs { World } {
-    let heard = std.bytes.Bytes.new()
-    let watched: u64 = 0
+    let heard = Buffer.new()
     while !p.closed {
         for c in mut p.child {
             c.flush()
-            if c.wire.serial != watched {
-                watched = c.wire.serial
-                let _ = readers.send(Opened { serial: watched, output: c.wire.output })
+            if !c.wire.watched {
+                c.wire.watched = true
+                let _ = readers.send(Opened { serial: c.wire.serial, output: c.wire.output })
             }
         }
         let ms = p.nap()
         // A full pipe does not say when it has room again.
-        if !p.child.is_empty() && p.child[0].unsent.len() > 0 { ms = if ms < 0 { 5 } else { std.num.min(ms, 5) } }
+        if !p.child.is_empty() && p.child[0].has_unsent() { ms = if ms < 0 { 5 } else { std.num.min(ms, 5) } }
         let next = inbox.recv_timeout(if ms < 0 { 3_600_000_000_000 } else { ms.to_u64() * 1_000_000 })
-        match next {
-            .Ok(h) => {
-                p.hear(mut heard, h)
-                while !p.closed { if inbox.try_recv() is .Ok(more) { p.hear(mut heard, more) } else { break } }
-            }
-            .Err(_) => ()
+        if next is .Ok(h) { p.hear(mut heard, h) }
+        while !p.closed {
+            if inbox.try_recv() is .Ok(more) { p.hear(mut heard, more) } else { break }
         }
         p.expire()
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, Kernel } {
+    provide { std.sys.Host, std.sys.Threads.Live, Kernel } {
         let args = std.os.args()
         if args.len() == 1 && args[0] == "--help" {
             std.sys.Stdio.write_out(bytes_of("$USAGE\n")) ?? ()
@@ -188,24 +193,58 @@ pub fn main() -> u8 {
         let home = std.sys.Env.var_non_empty("USERPROFILE") ?? ""
         let inbox = std.sync.Channel.unbounded<Heard>()
         let readers = std.sync.Channel.unbounded<Opened>()
-        let _ = std.tasks.run_workers<u64>(3) { i =>
-            if i == 0 {
-                let p = Proxy.new(options, home)
-                serve(mut p, inbox, readers)
-                if p.released() is .Some(c) { c.kill() }
-                // The readers are blocked in a read: only the end of the process frees them.
-                std.sys.Process.exit(0)
-            } else if i == 1 { pour(Kernel.std_handle(0xFFFF_FFF6), 0, inbox) } else {
+        let stdin_tx = inbox.sink()
+        let stdin_thread = match std.sys.Thread.spawn<std.sync.Sink<Heard>, ()>(move stdin_tx, std.sys.Thread.Options {}, { move tx =>
+            pour(Kernel.std_handle(0xFFFF_FFF6), 0, tx)
+            std.sync.Sink.release(move tx)
+        }) {
+            .Ok(t) => t
+            .Err(err) => {
+                std.sync.Sink.release(move err.arg)
+                std.sync.Channel.release(move inbox)
+                std.sync.Channel.release(move readers)
+                warn("cannot start stdin reader")
+                return 1
+            }
+        }
+        let child_tx = inbox.sink()
+        let code: u8 = readers.with_receiver { rx =>
+            let child_args = ChildReader { rx: rx.share(), tx: move child_tx }
+            match std.sys.Thread.spawn<ChildReader, ()>(move child_args, std.sys.Thread.Options {}, { move arg =>
                 while true {
-                    let next = readers.recv() catch { _ => break }
-                    pour(next.output, next.serial, inbox)
+                    let next = arg.rx.recv() catch { std.sync.ChannelClosed {} => break }
+                    pour(next.output, next.serial, arg.tx)
                     let _ = Kernel.close(next.output)
                 }
+                match move arg { ChildReader { rx: r, tx: t } => {
+                    std.sync.Receiver.release(move r)
+                    std.sync.Sink.release(move t)
+                } }
+            }) {
+                .Ok(child_thread) => {
+                    let p = Proxy.new(options, home)
+                    serve(mut p, inbox, readers)
+                    if p.released() is .Some(c) { c.kill() }
+                    // The readers are blocked in a read: only the end of the process frees them.
+                    std.sys.Process.exit(0)
+                    readers.close()
+                    let _ = std.sys.Thread.join(move child_thread)
+                    0
+                }
+                .Err(err) => {
+                    match move err.arg { ChildReader { rx: r, tx: t } => {
+                        std.sync.Receiver.release(move r)
+                        std.sync.Sink.release(move t)
+                    } }
+                    warn("cannot start child reader")
+                    1
+                }
             }
-            i
         }
+        if code != 0 { std.sys.Process.exit(code) }
+        let _ = std.sys.Thread.join(move stdin_thread)
         std.sync.Channel.release(move inbox)
         std.sync.Channel.release(move readers)
-        0
+        code
     }
 }

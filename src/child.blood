@@ -4,12 +4,37 @@ namespace lazy
 /// `Listing` names the list and, for protocol 2026-07-28, the version it was asked in.
 pub enum Waiting { Opening, Listing(str, str), Asked(str) }
 pub struct Pending { id: u64, what: Waiting, until: u64 }
-pub struct Callback { id: str, mapped: str }
+pub struct Callback { id: str, mapped: str, until: u64 }
+
+const SHRINK_AT: u64 = 65_536
+
+/// Cursor-backed byte buffer: avoids O(n^2) front shifts and releases oversized allocations once drained.
+pub struct Buffer { data: std.bytes.Bytes, at: u64 }
+
+pub fn Buffer.new() -> Buffer { Buffer { data: std.bytes.Bytes.new(), at: 0 } }
+pub fn Buffer.is_empty(b: Buffer) -> bool { b.at == b.data.len() }
+pub fn Buffer.view(b: Buffer) -> [u8] from { b } { b.data.view_of()[b.at..] }
+pub fn Buffer.push_bytes(mut b: Buffer, xs: [u8]) { b.data.push_bytes(xs) }
+pub fn Buffer.push_str(mut b: Buffer, s: str) { b.data.push_str(s) }
+pub fn Buffer.push_byte(mut b: Buffer, x: u8) { b.data.push_byte(x) }
+pub fn Buffer.advance(mut b: Buffer, count: u64) {
+    b.at = b.at + count
+    if b.at == b.data.len() {
+        b.at = 0
+        if b.data.cap() > SHRINK_AT { b.data = std.bytes.Bytes.new() } else { b.data.clear() }
+    }
+}
+pub fn Buffer.compact(mut b: Buffer) {
+    if b.at >= SHRINK_AT && b.at * 2 >= b.data.len() {
+        b.data.consume(b.at)
+        b.at = 0
+    }
+}
 
 pub struct Child {
     wire: Wire
-    heard: std.bytes.Bytes
-    unsent: std.bytes.Bytes
+    heard: Buffer
+    unsent: Buffer
     next: u64
     pending: Vec<Pending>
     callbacks: Vec<Callback>
@@ -21,10 +46,11 @@ pub struct Child {
     active: bool
     broken: bool
     idle_at: Option<u64>
+    exited_at: Option<u64>
 }
 
-pub fn Child.start(command: Vec<str>) -> Child needs { System, std.sys.Clock } fails { std.os.Errno } {
-    Child { wire: Wire.open(command, std.sys.Clock.now())?, heard: std.bytes.Bytes.new(), unsent: std.bytes.Bytes.new(), next: 0, pending: [], callbacks: [], greeted: false, spent: false, accepted: false, active: false, broken: false, idle_at: .None }
+pub fn Child.start(command: Vec<str>, serial: u64) -> Child needs { System } fails { std.os.Errno } {
+    Child { wire: Wire.open(command, serial)?, heard: Buffer.new(), unsent: Buffer.new(), next: 0, pending: [], callbacks: [], greeted: false, spent: false, accepted: false, active: false, broken: false, idle_at: .None, exited_at: .None }
 }
 
 pub fn Child.kill(c: Child) needs { System } { c.wire.kill() }
@@ -32,15 +58,18 @@ pub fn Child.kill(c: Child) needs { System } { c.wire.kill() }
 /// A descendant can hold the output open after the server ends, so a closed output is not enough.
 pub fn Child.gone(c: Child) -> bool needs { System } { c.wire.gone() }
 
+pub fn Child.has_unsent(c: Child) -> bool { !c.unsent.is_empty() }
+
 /// Delivers what fits in the pipe; the rest waits for the next turn of the loop.
 pub fn Child.flush(mut c: Child) needs { System } {
-    while c.unsent.len() > 0 && !c.broken {
-        match c.wire.send(c.unsent.view_of()) {
-            .Some(0) => return
-            .Some(n) => c.unsent.consume(n)
+    while !c.unsent.is_empty() && !c.broken {
+        match c.wire.send(c.unsent.view()) {
+            .Some(0) => break
+            .Some(n) => c.unsent.advance(n)
             .None => c.broken = true
         }
     }
+    c.unsent.compact()
 }
 
 pub fn Child.tell(mut c: Child, message: str) needs { System } {

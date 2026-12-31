@@ -1,0 +1,13 @@
+{
+  "name": "@lennix1337/mcp-lazy",
+  "version": "0.1.0",
+  "description": "Start MCP servers only when your agent calls them. Same tools, a few MB per idle server instead of hundreds, for Claude Code, Codex and any stdio MCP client",
+  "license": "MIT",
+  "os": ["linux", "win32"],
+  "bin": { "mcp-lazy": "launch.js" },
+  "files": ["bin/", "launch.js"],
+  "keywords": ["mcp", "mcp-server", "model-context-protocol", "proxy", "lazy", "claude-code", "codex", "ai-agents"],
+  "repository": { "type": "git", "url": "git+https://github.com/lennix1337/mcp-lazy.git" },
+  "homepage": "https://github.com/lennix1337/mcp-lazy#readme",
+  "publishConfig": { "access": "public" }
+}

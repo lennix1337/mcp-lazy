@@ -2,6 +2,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
 permissions:
   contents: read
@@ -10,7 +11,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-latest]
+        include:
+          - { os: ubuntu-24.04, asset: mcp-lazy-linux-x86_64 }
+          - { os: ubuntu-24.04-arm, asset: mcp-lazy-linux-arm64 }
+          - { os: windows-latest, asset: mcp-lazy-windows-x86_64.exe }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -27,3 +31,74 @@ jobs:
       - if: runner.os == 'Windows'
         run: ./build.ps1
         shell: pwsh
+      - run: cp build/mcp-lazy${{ runner.os == 'Windows' && '.exe' || '' }} ${{ matrix.asset }}
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+  package:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mcp-lazy-*
+          path: npm/bin
+          merge-multiple: true
+      - run: |
+          chmod +x npm/bin/*
+          (cd npm/bin && sha256sum mcp-lazy-* > ../../SHA256SUMS)
+          cp README.md LICENSE npm/
+          npm pack ./npm
+          npm install -g --prefix "$RUNNER_TEMP/npm" --ignore-scripts ./lennix1337-mcp-lazy-*.tgz
+          "$RUNNER_TEMP/npm/bin/mcp-lazy" --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: |
+            lennix1337-mcp-lazy-*.tgz
+            SHA256SUMS
+            npm/bin
+  package-windows:
+    needs: package
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+      - run: |
+          npm install -g --ignore-scripts (Get-Item lennix1337-mcp-lazy-*.tgz).FullName
+          mcp-lazy --help
+        shell: pwsh
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package-windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+      - run: test -f "lennix1337-mcp-lazy-${GITHUB_REF_NAME#v}.tgz"
+      - run: npm publish "./lennix1337-mcp-lazy-${GITHUB_REF_NAME#v}.tgz" --provenance --access public
+      - run: gh release create "$GITHUB_REF_NAME" npm/bin/mcp-lazy-* SHA256SUMS --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

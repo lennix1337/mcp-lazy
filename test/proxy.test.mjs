@@ -156,6 +156,7 @@ test('2026-07-28 requests need no initialize, and discovery and lists are then c
     }
     await client.close();
     assert.equal(f.pids().length, 1);
+    assert.deepEqual(f.records().flatMap(event => event.method ?? []), ['server/discover', 'tools/list', 'tools/call']);
   }
 });
 

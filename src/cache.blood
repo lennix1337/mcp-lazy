@@ -3,11 +3,12 @@ namespace lazy
 
 pub struct Listed { method: str, result: str }
 pub struct Known { requested: str, version: str, initialize: str, lists: Vec<Listed> }
-/// The same, for protocol 2026-07-28. `discover` holds the `result` or the `error` member of the answer; empty while unknown.
-pub struct Modern { protocol: str, discover: str, lists: Vec<Listed> }
+/// The same, for protocol 2026-07-28 and one `declared` client. `discover` holds the `result` or the `error` member of the answer,
+/// empty while unknown; a refusal the server never said itself lasts `until` a wall-clock time. `server` is the last `serverInfo` seen.
+pub struct Modern { asked: str, discover: str, until: i64, server: str, lists: Vec<Listed> }
 pub struct Place { parent: str, dir: str, file: str, alone: str }
 
-pub fn Modern.none(protocol: str) -> Modern { Modern { protocol: protocol.clone(), discover: "", lists: [] } }
+pub fn Modern.none(asked: str) -> Modern { Modern { asked: asked.clone(), discover: "", until: 0, server: "", lists: [] } }
 
 pub fn kind_of(method: str) -> str {
     match method { "tools/list" => "tools", "resources/list" => "resources", "prompts/list" => "prompts", _ => "" }
@@ -95,10 +96,12 @@ pub fn Place.load(p: Place) -> Option<Known> needs { std.sys.Fs, std.sys.Stdio }
     .None
 }
 
-pub fn Place.load_alone(p: Place) -> Modern needs { std.sys.Fs, std.sys.Stdio } {
+pub fn Place.load_alone(p: Place) -> Modern needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let .Some(saved) = saved_in(p.alone) else { return Modern.none("") }
     let discover = member(saved, "discover") ?? ""
-    Modern { protocol: text_member(saved, "protocol") ?? "", discover: if discover.starts_with("{") { discover } else { "" }, lists: lists_in(saved) }
+    let until = std.num.parse_i64(member(saved, "until") ?? "0") ?? 0
+    let kept = discover.starts_with("{") && (until == 0 || std.time.wall_ns() < until)
+    Modern { asked: text_member(saved, "asked") ?? "", discover: if kept { discover } else { "" }, until: if kept { until } else { 0 }, server: member(saved, "server") ?? "", lists: lists_in(saved) }
 }
 
 fn written(lists: Vec<Listed>) -> str {
@@ -124,6 +127,7 @@ pub fn Place.save(p: Place, k: Known) needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 pub fn Place.save_alone(p: Place, m: Modern) needs { std.sys.Fs, std.sys.Stdio } {
-    let discover = if m.discover == "" { "" } else { "\"discover\":${m.discover}," }
-    p.write(p.alone, "{\"protocol\":${quoted(m.protocol)},$discover\"lists\":${written(m.lists)}}")
+    let discover = if m.discover == "" { "" } else { "\"discover\":${m.discover},\"until\":${m.until}," }
+    let server = if m.server == "" { "" } else { "\"server\":${m.server}," }
+    p.write(p.alone, "{\"asked\":${quoted(m.asked)},$discover$server\"lists\":${written(m.lists)}}")
 }

@@ -15,6 +15,8 @@ pub struct Child {
     callbacks: Vec<Callback>
     /// `initialize` was sent. A server that only serves 2026-07-28 requests never gets it.
     greeted: bool
+    /// It refused `server/discover`, so `initialize` goes to a fresh process, which gets it first.
+    spent: bool
     accepted: bool
     active: bool
     broken: bool
@@ -22,7 +24,7 @@ pub struct Child {
 }
 
 pub fn Child.start(command: Vec<str>) -> Child needs { System, std.sys.Clock } fails { std.os.Errno } {
-    Child { wire: Wire.open(command, std.sys.Clock.now())?, heard: std.bytes.Bytes.new(), unsent: std.bytes.Bytes.new(), next: 0, pending: [], callbacks: [], greeted: false, accepted: false, active: false, broken: false, idle_at: .None }
+    Child { wire: Wire.open(command, std.sys.Clock.now())?, heard: std.bytes.Bytes.new(), unsent: std.bytes.Bytes.new(), next: 0, pending: [], callbacks: [], greeted: false, spent: false, accepted: false, active: false, broken: false, idle_at: .None }
 }
 
 pub fn Child.kill(c: Child) needs { System } { c.wire.kill() }

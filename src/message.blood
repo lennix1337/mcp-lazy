@@ -44,9 +44,11 @@ pub fn keys(object: str) -> Vec<str> {
 pub fn plain_text(value: str) -> str {
     try { std.json.Cursor.new(bytes_of(value)).as_str()? } catch { _ => "" }
 }
-/// The protocol a request declares for itself (2026-07-28 on); empty under the older handshake.
-pub fn declared_protocol(params: Option<str>) -> str {
-    text_member(member(params ?? "{}", "_meta") ?? "{}", "io.modelcontextprotocol/protocolVersion") ?? ""
+/// What a 2026-07-28 request declares and its answer may depend on: the protocol and the client's capabilities. Empty under the older handshake.
+pub fn declared(params: Option<str>) -> str {
+    let meta = member(params ?? "{}", "_meta") ?? "{}"
+    let .Some(protocol) = text_member(meta, "io.modelcontextprotocol/protocolVersion") else { return "" }
+    "$protocol ${member(meta, "io.modelcontextprotocol/clientCapabilities") ?? "{}"}"
 }
 pub fn server_of(result: str) -> Option<str> { member(member(result, "_meta") ?? "{}", "io.modelcontextprotocol/serverInfo") }
 pub fn is_object(value: Option<str>) -> bool { if value is .Some(v) { v.starts_with("{") } else { false } }

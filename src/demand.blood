@@ -33,6 +33,12 @@ fn guessed(tool: str, arguments: str) -> str {
     ""
 }
 
+/// One of the two tools that stand for the list: only these need the list to be understood.
+pub fn virtual_call(params: str) -> bool {
+    let asked = text_member(params, "name") ?? ""
+    asked == DESCRIBE || asked == CALL
+}
+
 pub enum Demand { Pass, Rewrite(str), Say(str) }
 
 fn said(text: str, wrong: bool) -> Demand { .Say("{\"content\":[{\"type\":\"text\",\"text\":${quoted(text)}}]${if wrong { ",\"isError\":true" } else { "" }}}") }

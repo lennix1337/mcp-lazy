@@ -6,6 +6,8 @@ const INTERRUPTED: str = "{\"code\":-32000,\"message\":\"MCP child disconnected;
 const TIMED_OUT: str = "MCP child request timed out; request was not replayed"
 const VERSION_CHANGED: str = "{\"code\":-32000,\"message\":\"MCP child protocol version changed; reconnect to initialize again\"}"
 const NO_DISCOVER: str = "{\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"
+/// How long a probe the server left without an answer of its own stays refused: it may have failed only that time.
+const PROBE_AGAIN: i64 = 3_600_000_000_000
 const EXIT_CHECK: u64 = 1_000_000_000
 
 pub bundle World = { System, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
@@ -13,16 +15,19 @@ pub bundle World = { System, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
 struct Options { command: Vec<str>, idle: u64, patience: u64, on_demand: bool }
 
 enum Stage { Opening, Ready, Listing(str), Sent(u64) }
-/// `protocol` is what the request declares for itself; empty under the older handshake.
-struct Call { id: str, method: str, params: Option<str>, protocol: str, stage: Stage }
+/// `asked` is what the request declares for itself; empty under the older handshake.
+struct Call { id: str, method: str, params: Option<str>, asked: str, stage: Stage }
 
 struct Proxy {
     options: Options
     place: Place
     known: Vec<Known>
     alone: Modern
-    /// The protocol of a `server/discover` of this session that has no result yet.
+    /// What a `server/discover` of this session declared, while it has no result, and the error the server gave for it.
     probe: str
+    refusal: str
+    /// A handshake waits for a spent process to finish what it was asked.
+    deferred: bool
     first: Option<str>
     requested: str
     opening: Option<str>
@@ -64,7 +69,7 @@ fn Proxy.new(options: Options, home: str) -> Proxy needs { World } {
     let place = place_of(home, options.command)
     let known: Vec<Known> = if place.load() is .Some(k) { [k] } else { [] }
     let alone = place.load_alone()
-    Proxy { options: options.clone(), place, known, alone, probe: "", first: .None, requested: "", opening: .None, advertised: .None, reconnect: false, notified: false, initialized: false, child: [], calls: [], callbacks: 0, closed: false }
+    Proxy { options: options.clone(), place, known, alone, probe: "", refusal: "", deferred: false, first: .None, requested: "", opening: .None, advertised: .None, reconnect: false, notified: false, initialized: false, child: [], calls: [], callbacks: 0, closed: false }
 }
 
 fn Proxy.send(mut p: Proxy, message: str) needs { World } {
@@ -82,31 +87,31 @@ fn Proxy.answer(mut p: Proxy, id: str, answer: Answer) needs { World } {
 }
 
 /// The answer to a list, reduced to the two tools of `--on-demand-tools` when that was asked for.
-fn Proxy.answer_list(mut p: Proxy, id: str, method: str, protocol: str, answer: Answer) needs { World } {
+fn Proxy.answer_list(mut p: Proxy, id: str, method: str, asked: str, answer: Answer) needs { World } {
     if p.options.on_demand && method == "tools/list" {
         if answer is .Result(.Some(list)) {
             if complete_list(method, list) {
-                p.answer(id, .Result(.Some(on_demand_list(list, p.server_name(protocol)))))
+                p.answer(id, .Result(.Some(on_demand_list(list, p.server_name(asked)))))
                 return
             }
         }
     }
     p.answer(id, answer)
 }
-fn Proxy.server_name(p: Proxy, protocol: str) -> str {
-    let info: Option<str> = if protocol != "" { server_of(member(p.alone.discover, "result") ?? "{}") } else if p.known.is_empty() { .None } else { member(p.known[0].initialize, "serverInfo") }
+fn Proxy.server_name(p: Proxy, asked: str) -> str {
+    let info: Option<str> = if asked != "" { .Some(p.alone.server.clone()) } else if p.known.is_empty() { .None } else { member(p.known[0].initialize, "serverInfo") }
     text_member(info ?? "{}", "name") ?? "MCP"
 }
 /// The cached list for a request: the older handshake and 2026-07-28 each have their own.
-fn Proxy.list_of(p: Proxy, method: str, protocol: str) -> Option<str> {
-    if protocol != "" { return if p.alone.protocol == protocol { p.alone.list(method) } else { .None } }
+fn Proxy.list_of(p: Proxy, method: str, asked: str) -> Option<str> {
+    if asked != "" { return if p.alone.asked == asked { p.alone.list(method) } else { .None } }
     if p.known.is_empty() { .None } else { p.known[0].list(method) }
 }
 
 /// Settles a call of the two tools with the list at hand. True when nothing is left to do.
 fn Proxy.on_demand(mut p: Proxy, mut call: Call) -> bool needs { World } {
     if !p.options.on_demand || call.method != "tools/call" { return false }
-    let .Some(list) = p.list_of("tools/list", call.protocol) else { return false }
+    let .Some(list) = p.list_of("tools/list", call.asked) else { return false }
     match on_demand_call(call.params ?? "{}", list) {
         .Pass => false
         .Rewrite(params) => {
@@ -114,7 +119,7 @@ fn Proxy.on_demand(mut p: Proxy, mut call: Call) -> bool needs { World } {
             false
         }
         .Say(result) => {
-            let said = if call.protocol == "" { result.clone() } else { "{\"resultType\":\"complete\",${result[1..]}" }
+            let said = if call.asked == "" { result.clone() } else { "{\"resultType\":\"complete\",${result[1..]}" }
             p.answer(call.id, .Result(.Some(said)))
             true
         }
@@ -152,7 +157,7 @@ fn Proxy.child_line(mut p: Proxy) -> Option<str> {
 fn Proxy.drop_child(mut p: Proxy, why: str) needs { World } {
     let .Some(c) = p.released() else { return }
     c.kill()
-    if !c.accepted { p.ready(.Error(why.clone())) }
+    if !c.accepted && !c.spent { p.ready(.Error(why.clone())) }
     let waiting = move p.calls
     p.calls = []
     for call in move waiting {
@@ -179,6 +184,14 @@ fn Proxy.start(mut p: Proxy) -> bool needs { World } {
 
 /// Starts the server and opens a session in it, once.
 fn Proxy.connect(mut p: Proxy) needs { World } {
+    p.deferred = false
+    if !p.child.is_empty() && p.child[0].spent {
+        if !p.child[0].pending.is_empty() {
+            p.deferred = true
+            return
+        }
+        if p.released() is .Some(c) { c.kill() }
+    }
     if !p.start() {
         let lost = Answer.Error(INTERRUPTED.clone())
         p.ready(lost)
@@ -261,11 +274,16 @@ fn Proxy.finish_opening(mut p: Proxy) needs { World } {
 }
 
 fn Proxy.drop_alone(mut p: Proxy) needs { World } {
-    if p.alone.protocol == "" { return }
-    p.alone = Modern.none(p.alone.protocol)
+    if p.alone.asked == "" { return }
+    p.alone = Modern.none(p.alone.asked)
     p.place.save_alone(p.alone)
 }
-fn Proxy.speak(mut p: Proxy, protocol: str) { if p.alone.protocol != protocol { p.alone = Modern.none(protocol) } }
+fn Proxy.speak(mut p: Proxy, asked: str) {
+    if p.alone.asked == asked { return }
+    let server = p.alone.server.clone()
+    p.alone = Modern.none(asked)
+    p.alone.server = server
+}
 
 /// The client fell back to `initialize` and the server took it, so its `server/discover` is refused from the cache next time.
 fn Proxy.fell_back(mut p: Proxy) needs { World } {
@@ -273,20 +291,37 @@ fn Proxy.fell_back(mut p: Proxy) needs { World } {
     p.speak(p.probe.clone())
     p.probe = ""
     if p.alone.discover == "" {
-        p.alone.discover = NO_DISCOVER.clone()
+        if p.refusal == "" {
+            p.alone.discover = NO_DISCOVER.clone()
+            p.alone.until = std.time.wall_ns() + PROBE_AGAIN
+        } else {
+            p.alone.discover = "{\"error\":${p.refusal}}"
+        }
         p.place.save_alone(p.alone)
     }
 }
 
+/// The server's own error for the probe. -32603 and -32000 say that something failed this time, so nothing is kept of them.
+fn Proxy.refused(mut p: Proxy, error: str) {
+    let code = member(error, "code") ?? ""
+    if code == "-32603" || code == "-32000" { p.probe = "" } else { p.refusal = error.clone() }
+    for c in mut p.child { if !c.greeted { c.spent = true } }
+}
+
 /// What a 2026-07-28 answer tells about the server: the discovery is kept, and another version drops what was kept.
-fn Proxy.learn(mut p: Proxy, method: str, protocol: str, answer: Answer) needs { World } {
+fn Proxy.learn(mut p: Proxy, method: str, asked: str, answer: Answer) needs { World } {
     let .Result(.Some(result)) = answer else { return }
-    let before = server_of(member(p.alone.discover, "result") ?? "{}")
-    if before is .Some(old) && server_of(result) is .Some(now) && old != now { p.drop_alone() }
+    if server_of(result) is .Some(now) && now != p.alone.server {
+        if p.alone.server != "" { p.drop_alone() }
+        if p.alone.asked == "" { p.speak(asked) }
+        p.alone.server = now.clone()
+        p.place.save_alone(p.alone)
+    }
     if method != "server/discover" { return }
     p.probe = ""
-    p.speak(protocol)
+    p.speak(asked)
     p.alone.discover = "{\"result\":$result}"
+    p.alone.until = 0
     p.place.save_alone(p.alone)
 }
 
@@ -337,7 +372,7 @@ fn Proxy.open(mut p: Proxy, id: str, params: Option<str>) needs { World } {
 
 fn plain_list(call: Call) -> bool {
     if kind_of(call.method) == "" { return false }
-    if call.protocol != "" {
+    if call.asked != "" {
         let names = keys(call.params ?? "{}")
         return names.len() == 1 && names[0] == "_meta"
     }
@@ -346,19 +381,20 @@ fn plain_list(call: Call) -> bool {
 
 fn Proxy.from_cache(mut p: Proxy, call: Call) -> bool needs { World } {
     if !plain_list(call) { return false }
-    let .Some(result) = p.list_of(call.method, call.protocol) else { return false }
-    p.answer_list(call.id, call.method, call.protocol, .Result(.Some(result)))
+    let .Some(result) = p.list_of(call.method, call.asked) else { return false }
+    p.answer_list(call.id, call.method, call.asked, .Result(.Some(result)))
     true
 }
 
 /// A 2026-07-28 request declares all it needs, so it reaches the server with no handshake before it.
 fn Proxy.route_alone(mut p: Proxy, move call: Call) needs { World } {
     if call.method == "server/discover" {
-        if p.alone.protocol == call.protocol && p.alone.discover != "" {
+        if p.alone.asked == call.asked && p.alone.discover != "" {
             p.send("{\"jsonrpc\":\"2.0\",\"id\":${call.id},${p.alone.discover[1..]}")
             return
         }
-        p.probe = call.protocol.clone()
+        p.probe = call.asked.clone()
+        p.refusal = ""
     }
     if p.from_cache(call) || p.on_demand(mut call) { return }
     if p.start() { p.pass(call) } else { p.refuse(call.id, INTERRUPTED) }
@@ -379,7 +415,7 @@ fn Proxy.route(mut p: Proxy, move call: Call) needs { World } {
 }
 
 fn Proxy.pass(mut p: Proxy, move call: Call) needs { World } {
-    if plain_list(call) && p.listing_now(call.method, call.protocol) {
+    if plain_list(call) && p.listing_now(call.method, call.asked) {
         call.stage = .Listing(call.method.clone())
         p.calls.push(call)
         return
@@ -389,13 +425,13 @@ fn Proxy.pass(mut p: Proxy, move call: Call) needs { World } {
         return
     }
     // The list was dropped by a change in the server: it is asked for again before the call is understood.
-    let listable = call.protocol != "" || !p.known.is_empty() && p.known[0].offers("tools/list")
-    if p.options.on_demand && call.method == "tools/call" && listable && p.list_of("tools/list", call.protocol) is .None {
-        let protocol = call.protocol.clone()
-        let params: Option<str> = if protocol == "" { .None } else { .Some("{\"_meta\":${member(call.params ?? "{}", "_meta") ?? "{}"}}") }
+    let listable = call.asked != "" || !p.known.is_empty() && p.known[0].offers("tools/list")
+    if p.options.on_demand && call.method == "tools/call" && virtual_call(call.params ?? "{}") && listable && p.list_of("tools/list", call.asked) is .None {
+        let asked = call.asked.clone()
+        let params: Option<str> = if asked == "" { .None } else { .Some("{\"_meta\":${member(call.params ?? "{}", "_meta") ?? "{}"}}") }
         call.stage = .Listing("tools/list")
         p.calls.push(call)
-        if !p.listing_now("tools/list", protocol) { p.ask("tools/list", params, .Listing("tools/list", protocol.clone())) }
+        if !p.listing_now("tools/list", asked) { p.ask("tools/list", params, .Listing("tools/list", asked.clone())) }
         return
     }
     p.forward(call)
@@ -407,8 +443,8 @@ fn Proxy.forward(mut p: Proxy, move call: Call) needs { World } {
     p.calls.push(call)
 }
 
-fn Proxy.listing_now(p: Proxy, method: str, protocol: str) -> bool {
-    for c in p.child { for i in 0..c.pending.len() { if c.pending[i].what is .Listing(m, v) && m == method && v == protocol { return true } } }
+fn Proxy.listing_now(p: Proxy, method: str, asked: str) -> bool {
+    for c in p.child { for i in 0..c.pending.len() { if c.pending[i].what is .Listing(m, v) && m == method && v == asked { return true } } }
     false
 }
 
@@ -431,14 +467,14 @@ fn Proxy.request(mut p: Proxy, id: str, method: str, params: Option<str>) needs 
         p.open(id, params)
         return
     }
-    let protocol = declared_protocol(params)
-    if protocol != "" && method == "subscriptions/listen" {
+    let asked = declared(params)
+    if asked != "" && method == "subscriptions/listen" {
         // No change is promised, so an open stream neither starts the server nor holds it.
         p.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":$id},\"notifications\":{}}}")
         return
     }
-    let call = Call { id: id.clone(), method: method.clone(), params: params.clone(), protocol: protocol.clone(), stage: .Opening }
-    if protocol != "" { p.route_alone(call) } else if !p.initialized && p.notified && p.opening is .Some(_) { p.calls.push(call) } else { p.route(call) }
+    let call = Call { id: id.clone(), method: method.clone(), params: params.clone(), asked: asked.clone(), stage: .Opening }
+    if asked != "" { p.route_alone(call) } else if !p.initialized && p.notified && p.opening is .Some(_) { p.calls.push(call) } else { p.route(call) }
 }
 
 fn Proxy.notice(mut p: Proxy, message: str, method: str) needs { World } {
@@ -497,16 +533,17 @@ fn Proxy.from_client(mut p: Proxy, line: str) needs { World } {
 fn Proxy.settle(mut p: Proxy, what: Waiting, answer: Answer) needs { World } {
     match what {
         .Opening => p.ready(answer)
-        .Listing(method, protocol) => {
-            p.remember(method, protocol, answer)
+        .Listing(method, asked) => {
+            if asked != "" { p.learn(method, asked, answer) }
+            p.remember(method, asked, answer)
             let waiting = move p.calls
             p.calls = []
             for call in move waiting {
-                if !(call.protocol == protocol && call.stage is .Listing(m) && m == method) {
+                if !(call.asked == asked && call.stage is .Listing(m) && m == method) {
                     p.calls.push(call)
                     continue
                 }
-                if call.method == method { p.answer_list(call.id, method, protocol, answer) } else if answer is .Error(_) { p.answer(call.id, answer) } else if p.list_of("tools/list", protocol) is .None {
+                if call.method == method { p.answer_list(call.id, method, asked, answer) } else if answer is .Error(_) { p.answer(call.id, answer) } else if p.list_of("tools/list", asked) is .None {
                     // A list in pages is not kept, so the client saw the real tools and calls them by name.
                     p.forward(call)
                 } else if !p.on_demand(mut call) { p.pass(call) }
@@ -516,15 +553,12 @@ fn Proxy.settle(mut p: Proxy, what: Waiting, answer: Answer) needs { World } {
             for i in 0..p.calls.len() {
                 if p.calls[i].id != id { continue }
                 let method = p.calls[i].method.clone()
-                let protocol = p.calls[i].protocol.clone()
-                if protocol != "" { p.learn(method, protocol, answer) }
-                if plain_list(p.calls[i]) { p.remember(method, protocol, answer) }
+                let asked = p.calls[i].asked.clone()
+                if asked != "" { p.learn(method, asked, answer) }
+                if plain_list(p.calls[i]) { p.remember(method, asked, answer) }
                 let _ = try p.calls.remove(i)
-                p.answer_list(id, method, protocol, answer)
-                // A refused probe: the session that follows gets a fresh process, with `initialize` first.
-                if method == "server/discover" && answer is .Error(_) && !p.child.is_empty() && !p.child[0].greeted && p.child[0].pending.is_empty() {
-                    if p.released() is .Some(c) { c.kill() }
-                }
+                p.answer_list(id, method, asked, answer)
+                if method == "server/discover" && answer is .Error(e) && e != error_of("-32000", TIMED_OUT) { p.refused(e) }
                 break
             }
         }
@@ -532,14 +566,14 @@ fn Proxy.settle(mut p: Proxy, what: Waiting, answer: Answer) needs { World } {
     p.rest()
 }
 
-fn Proxy.remember(mut p: Proxy, method: str, protocol: str, answer: Answer) needs { World } {
+fn Proxy.remember(mut p: Proxy, method: str, asked: str, answer: Answer) needs { World } {
     let .Result(.Some(result)) = answer else { return }
     if !complete_list(method, result) { return }
-    if protocol == "" {
+    if asked == "" {
         for k in mut p.known { k.keep(method, result) }
         p.save()
     } else {
-        p.speak(protocol)
+        p.speak(asked)
         p.alone.keep(method, result)
         p.place.save_alone(p.alone)
     }
@@ -622,6 +656,7 @@ fn Proxy.expire(mut p: Proxy) needs { World } {
         p.settle(w, .Error(error_of("-32000", TIMED_OUT)))
         if !opening { p.tell("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id,\"reason\":${quoted(TIMED_OUT)}}}") }
     }
+    if p.deferred && (p.child.is_empty() || p.child[0].pending.is_empty()) { p.connect() }
     if p.child.is_empty() { return }
     let over = (p.child[0].idle_at ?? now + 1) <= now
     let dead = p.child[0].broken || !p.child[0].pending.is_empty() && p.child[0].gone()

@@ -44,13 +44,15 @@ pub struct Child {
     spent: bool
     accepted: bool
     active: bool
+    /// It was asked for the lists that are in the cache, which may be older than it.
+    checked: bool
     broken: bool
     idle_at: Option<u64>
     exited_at: Option<u64>
 }
 
 pub fn Child.start(command: Vec<str>, serial: u64) -> Child needs { System } fails { std.os.Errno } {
-    Child { wire: Wire.open(command, serial)?, heard: Buffer.new(), unsent: Buffer.new(), next: 0, pending: [], callbacks: [], greeted: false, spent: false, accepted: false, active: false, broken: false, idle_at: .None, exited_at: .None }
+    Child { wire: Wire.open(command, serial)?, heard: Buffer.new(), unsent: Buffer.new(), next: 0, pending: [], callbacks: [], greeted: false, spent: false, accepted: false, active: false, checked: false, broken: false, idle_at: .None, exited_at: .None }
 }
 
 pub fn Child.kill(c: Child) needs { System } { c.wire.kill() }

@@ -234,8 +234,8 @@ fn Proxy.ready(mut p: Proxy, answer: Answer) needs { World } {
     }
     if outcome is .Result(_) {
         for c in mut p.child { c.accepted = true }
-        if p.initialized { p.activate() }
         p.renew(outcome)
+        if p.initialized { p.activate() }
         p.fell_back()
     } else if !p.child.is_empty() && !p.child[0].pending.is_empty() {
         // A 2026-07-28 request is still waiting in this process.
@@ -255,36 +255,45 @@ fn Proxy.activate(mut p: Proxy) needs { World } {
     if p.child_active() || !p.child_accepted() { return }
     for c in mut p.child { c.active = true }
     p.tell("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    p.ask_lists()
 }
 
-/// The server that started is another version, so the cached lists belong to the old one. The client is told and asks for the new ones.
+/// Keeps what the server that started says about itself. Another version drops the cached lists, and the client is told.
 fn Proxy.renew(mut p: Proxy, outcome: Answer) needs { World } {
     let result = if outcome is .Result(.Some(r)) { r.clone() } else { return }
-    if p.advertised is .None || p.known.is_empty() || member(p.known[0].initialize, "serverInfo") == member(result, "serverInfo") { return }
+    if p.advertised is .None || p.known.is_empty() || p.known[0].initialize == result { return }
     let old = p.known[0].clone()
-    p.known = [Known { requested: old.requested.clone(), version: old.version.clone(), initialize: result, lists: [] }]
+    let same = member(old.initialize, "serverInfo") == member(result, "serverInfo")
+    p.known = [Known { requested: old.requested.clone(), version: old.version.clone(), initialize: result, lists: if same { old.lists.clone() } else { [] } }]
     p.save()
+    if same { return }
     p.drop_alone()
     if p.initialized {
         for i in 0..old.lists.len() { p.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/${kind_of(old.lists[i].method)}/list_changed\"}") }
-        p.ask_lists()
     }
 }
 
-/// Asks the server for the lists missing from the cache.
+/// Asks a server that just started for its lists: the cached ones may be older than it, even in the same version.
 fn Proxy.ask_lists(mut p: Proxy) needs { World } {
     for method in ["tools/list", "resources/list", "prompts/list"] {
-        let missing = !p.known.is_empty() && p.known[0].offers(method) && p.known[0].list(method) is .None
-        if missing { p.ask(method, .None, .Listing(method.clone(), "")) }
+        if !p.known.is_empty() && p.known[0].offers(method) { p.ask(method, .None, .Listing(method.clone(), "")) }
     }
 }
 
 fn Proxy.finish_opening(mut p: Proxy) needs { World } {
     if p.initialized || p.advertised is .None || !p.notified { return }
     p.initialized = true
-    if !p.child_accepted() { return }
     p.activate()
-    p.ask_lists()
+}
+
+/// The same check for protocol 2026-07-28, with what the first request of this server declared.
+fn Proxy.check_alone(mut p: Proxy, asked: str, params: Option<str>) needs { World } {
+    if p.child.is_empty() || p.child[0].checked { return }
+    for c in mut p.child { c.checked = true }
+    let meta = "{\"_meta\":${member(params ?? "{}", "_meta") ?? "{}"}}"
+    for method in ["tools/list", "resources/list", "prompts/list"] {
+        if p.list_of(method, asked) is .Some(_) { p.ask(method, .Some(meta.clone()), .Listing(method.clone(), asked.clone())) }
+    }
 }
 
 fn Proxy.drop_alone(mut p: Proxy) needs { World } {
@@ -415,7 +424,13 @@ fn Proxy.route_alone(mut p: Proxy, move call: Call) needs { World } {
     }
     if p.from_cache(call) || p.on_demand(mut call) { return }
     p.prune_dead()
-    if p.start() { p.pass(call) } else { p.refuse(call.id, INTERRUPTED) }
+    if !p.start() {
+        p.refuse(call.id, INTERRUPTED)
+        return
+    }
+    let (method, asked, params) = (call.method.clone(), call.asked.clone(), call.params.clone())
+    p.pass(call)
+    if method != "server/discover" { p.check_alone(asked, params) }
 }
 
 /// A call in an open session: answered here, held until the server is up, or passed on.
@@ -590,10 +605,12 @@ fn Proxy.settle(mut p: Proxy, what: Waiting, answer: Answer) needs { World } {
 
 fn Proxy.remember(mut p: Proxy, method: str, asked: str, answer: Answer) needs { World } {
     let .Result(.Some(result)) = answer else { return }
-    if !complete_list(method, result) { return }
+    let before = p.list_of(method, asked)
+    if before is .Some(old) && old == result || !complete_list(method, result) { return }
     if asked == "" {
         for k in mut p.known { k.keep(method, result) }
         p.save()
+        if before is .Some(_) { p.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/${kind_of(method)}/list_changed\"}") }
     } else {
         p.speak(asked)
         p.alone.keep(method, result)

@@ -116,7 +116,7 @@ Each task takes about one more model turn, 1 to 2 seconds.
 - **The first call of a session waits for the server to start.** Calls that arrive meanwhile share that one server.
 - **An idle stop discards the server's session state**, such as an open project or a subscription. Raise `--idle-min` for servers that hold state.
 - **Nothing is replayed.** If the server dies during a call, that call gets an error, since it may already have had its effect. The next call starts the server again.
-- **An updated server refreshes its lists.** When the server that starts reports another version, the cached lists are replaced and the client gets `list_changed`. If only the server's configuration changed, delete `~/.cache/mcp-lazy`.
+- **A changed server refreshes its lists.** Each time the server starts, `mcp-lazy` asks it for its lists once. If one differs from the cached list, it is replaced and the client gets `list_changed` (under protocol 2026-07-28, the next `tools/list` has it). Until the server starts, a session sees the cached list.
 - **Nothing is left behind.** Ending `mcp-lazy` ends the server and everything it started: a process group on Linux, a job object on Windows. On Windows this holds even when `mcp-lazy` is killed.
 - **A server that shares one background process between sessions does not belong behind it**, for that same reason.
 - The cache is keyed by a hash of the command and its arguments. It does not contain arguments, environment variables or call results.

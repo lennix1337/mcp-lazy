@@ -1,6 +1,6 @@
 {
   "name": "@lennix1337/mcp-lazy",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Start MCP servers only when your agent calls them. Same tools, a few MB per idle server instead of hundreds, for Claude Code, Codex and any stdio MCP client",
   "license": "MIT",
   "os": ["linux", "win32"],
